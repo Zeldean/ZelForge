@@ -25,6 +25,7 @@ ZelForge is an early rebuild. The current useful modules are:
 | Core | `zel` | Init, paths, config, module listing, shared domains |
 | Timer | `zeltimer` | Timers, live log, save, status, demo TUI |
 | Task | `zeltask` | Basic tasks, priorities, shared domains, demo TUI |
+| Media | `zelmedia` | Movies: layered offline + TMDB-verified rename, JSON metadata store |
 
 Other module commands exist as placeholders while the old tools are rebuilt
 piece by piece.
@@ -74,6 +75,16 @@ zeltask list
 zeltask show <task-id>
 zeltask done <task-id>
 zeltask tui
+```
+
+Media commands:
+
+```bash
+zelmedia init ~/Media --api-key <TMDB_V3_KEY>
+zelmedia status
+zelmedia movies rename --dry-run
+zelmedia movies rename --offline
+zelmedia movies show "Blade Runner 2049"
 ```
 
 ## Storage

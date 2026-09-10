@@ -1,27 +1,26 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
-import urllib.parse
-import urllib.request
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from difflib import SequenceMatcher
 from pathlib import Path
 from uuid import uuid4
 
 from zelforge.core import config
 
-from . import storage
-from .models import MEDIA_DIRS, MOVIE_READY_PATTERN, build_movie_filename, clean_name_part, is_video_file
-
-
-TMDB_API = "https://api.themoviedb.org/3"
-MIN_TITLE_SIMILARITY = 0.86
-MIN_TOKEN_OVERLAP = 0.80
+from . import candidates, matching, models, naming, storage, tmdb
+from .models import (
+    MEDIA_DIRS,
+    Candidate,
+    build_movie_filename,
+    clean_name_part,
+    is_video_file,
+)
+from .tmdb import ApiKeyInfo, ApiKeyStatus
 
 
 @dataclass
@@ -33,8 +32,27 @@ class FileAction:
     reason: str = ""
 
 
-def init_media(media_dir: str | None = None) -> dict:
-    """Create the media folder structure and module state."""
+@dataclass
+class RenameOutcome:
+    """Result of a movie-rename run."""
+
+    actions: list[FileAction]
+    used_tmdb: bool
+    api_key: ApiKeyInfo
+
+
+# --------------------------------------------------------------------------
+# init / paths / status
+# --------------------------------------------------------------------------
+
+
+def init_media(media_dir: str | None = None, *, api_key: str | None = None) -> dict:
+    """Create the media folder structure and module state.
+
+    Non-interactive: any prompting lives in ``cli.py``. When ``api_key`` is
+    given it is validated and stored, and the returned dict gains an
+    ``"api_key"`` :class:`ApiKeyInfo` entry.
+    """
     root = Path(media_dir).expanduser() if media_dir else get_media_root()
     paths = {
         "media.root": root,
@@ -53,7 +71,11 @@ def init_media(media_dir: str | None = None) -> dict:
         config.set_path(key, str(path))
 
     storage.init()
-    return {"status": "success", "root": root, "paths": paths}
+
+    result = {"status": "success", "root": root, "paths": paths}
+    if api_key:
+        result["api_key"] = set_api_key(api_key)
+    return result
 
 
 def get_media_root() -> Path:
@@ -86,17 +108,78 @@ def get_media_path(key: str, override: str | None = None) -> Path:
     return defaults[normalized]
 
 
+_PATH_KEYS = (
+    "media.root",
+    "media.audio",
+    "media.documents",
+    "media.images",
+    "media.video",
+    "media.movies",
+    "media.shows",
+)
+
+
 def get_media_paths() -> dict[str, Path]:
-    keys = [
-        "media.root",
-        "media.audio",
-        "media.documents",
-        "media.images",
-        "media.video",
-        "media.movies",
-        "media.shows",
+    return {key: get_media_path(key) for key in _PATH_KEYS}
+
+
+def media_status() -> dict:
+    """Return a snapshot of the media module: state, store, key, paths.
+
+    No network call is made unless an API key is configured.
+    """
+    key, _source = tmdb.resolve_api_key()
+    if key is None:
+        api_key = ApiKeyInfo(ApiKeyStatus.MISSING, "none", "")
+    else:
+        api_key = tmdb.check_api_key()
+
+    movies_path = storage.get_movies_path()
+    movie_count = (
+        len(storage.load_movies_data()["movies"]) if movies_path.exists() else 0
+    )
+
+    paths = [
+        {
+            "key": path_key,
+            "value": str(get_media_path(path_key)),
+            "source": "set" if config.get_path(path_key) is not None else "default",
+        }
+        for path_key in _PATH_KEYS
     ]
-    return {key: get_media_path(key) for key in keys}
+
+    return {
+        "state_dir": storage.get_media_state_dir(),
+        "movies_path": movies_path,
+        "movie_count": movie_count,
+        "api_key": api_key,
+        "paths": paths,
+    }
+
+
+def set_api_key(key: str) -> ApiKeyInfo:
+    """Validate ``key`` against TMDB and store it in the shared config.
+
+    A ``VALID`` key is stored. An ``UNREACHABLE`` result is still stored (so the
+    key can be configured offline) with its ``detail`` left intact. An
+    ``INVALID`` key raises :class:`ValueError`.
+    """
+    info = tmdb.check_api_key(key, source="config")
+    if info.status is ApiKeyStatus.INVALID:
+        raise ValueError(f"TMDB rejected the API key: {info.detail or 'HTTP 401'}")
+
+    config.set_setting(tmdb.CONFIG_KEY_SETTING, key)
+    return info
+
+
+def find_movie(ref: str) -> dict | None:
+    """Look up one stored movie by path, tmdb_id, or title substring."""
+    return storage.find_movie(ref)
+
+
+# --------------------------------------------------------------------------
+# scan / move (unchanged)
+# --------------------------------------------------------------------------
 
 
 def scan_videos(folder: str | Path) -> list[dict]:
@@ -131,168 +214,322 @@ def move_videos(source: str, destination: str, dry_run: bool = False) -> list[Fi
     return actions
 
 
+# --------------------------------------------------------------------------
+# movie rename pipeline (Layer 1 offline -> Layer 2 TMDB-verified)
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class _Plan:
+    action: FileAction
+    method: str = ""  # "offline" | "tmdb" | ""
+    verified: bool = False
+    title: str | None = None
+    year: int | None = None
+    match: matching.ScoredMatch | None = None  # a fresh Layer 2 verification
+    match_meta: dict | None = None  # a cached match block reused as-is
+
+
 def rename_movies(
     folder: str | Path | None = None,
+    *,
     dry_run: bool = False,
     refresh: bool = False,
-) -> list[FileAction]:
+    offline: bool = False,
+    confirm: Callable[[list[FileAction]], bool] | None = None,
+) -> RenameOutcome:
+    """Rename movie files, Layer 1 (offline) first then Layer 2 (TMDB verified).
+
+    ``confirm`` is called once with the list of ``planned`` actions before any
+    disk write; returning ``False`` cancels those renames. ``dry_run`` plans
+    without touching disk or the store.
+    """
     root = get_media_path("movies", str(folder) if folder else None)
     _require_dir(root)
-    actions = []
 
-    for file_path in sorted(path for path in root.iterdir() if is_video_file(path)):
-        movie, reason = identify_movie(file_path, refresh=refresh)
-        if not movie:
-            actions.append(
-                FileAction(
-                    "rename",
-                    file_path,
-                    status="skipped",
-                    reason=reason or "metadata not found",
+    client = None if offline else tmdb.TmdbClient.from_config()
+    api_key = (
+        ApiKeyInfo(ApiKeyStatus.MISSING, "none", "")
+        if offline
+        else tmdb.check_api_key()
+    )
+    has_key = tmdb.resolve_api_key()[0] is not None
+    max_year = models.max_movie_year()
+    searched = False
+
+    plans: list[_Plan] = []
+    for path in sorted(p for p in root.iterdir() if is_video_file(p)):
+        analysis = naming.analyze(path)
+
+        # 2. already canonical
+        if analysis.is_ready:
+            plans.append(
+                _Plan(
+                    FileAction("rename", path, path, "unchanged", "already named")
                 )
             )
             continue
 
-        target = file_path.with_name(
-            build_movie_filename(movie["title"], movie["year"], file_path.suffix)
-        )
-        action = FileAction("rename", file_path, target)
-        if target == file_path:
-            action.status = "unchanged"
-        elif target.exists():
-            action.status = "skipped"
-            action.reason = "target exists"
-        elif not dry_run:
-            file_path.rename(target)
-            action.status = "done"
-            movie["path"] = str(target)
+        # 3. trivially reformattable offline
+        if analysis.is_close_enough:
+            target = naming.reformat_close_enough(path, analysis)
+            plans.append(
+                _Plan(
+                    _plan_action(path, target),
+                    method="offline",
+                    verified=False,
+                    title=analysis.offline_title,
+                    year=analysis.offline_year,
+                )
+            )
+            continue
 
-        storage.upsert_movie(movie)
-        actions.append(action)
+        # 4. already verified in the store -> rebuild from stored title/year
+        existing = storage.get_movie_by_path(path)
+        if (
+            existing
+            and (existing.get("match") or {}).get("verified")
+            and not refresh
+            and existing.get("title")
+        ):
+            target = path.with_name(
+                build_movie_filename(
+                    existing["title"], existing.get("year") or "", path.suffix
+                )
+            )
+            plans.append(
+                _Plan(
+                    _plan_action(path, target),
+                    method="tmdb",
+                    verified=True,
+                    title=existing["title"],
+                    year=existing.get("year"),
+                    match_meta=existing.get("match"),
+                )
+            )
+            continue
+
+        # 5. Layer 2: TMDB, verified
+        match = None
+        if client is not None:
+            cands = candidates.build_candidates(analysis)
+            try:
+                searched = True
+                match = matching.evaluate(
+                    cands, client.search_movie, max_year=max_year
+                )
+            except tmdb.TmdbError:
+                match = None
+
+        if match is not None:
+            target = path.with_name(
+                build_movie_filename(match.title, match.year or "", path.suffix)
+            )
+            plans.append(
+                _Plan(
+                    _plan_action(path, target),
+                    method="tmdb",
+                    verified=True,
+                    title=match.title,
+                    year=match.year,
+                    match=match,
+                )
+            )
+            continue
+
+        # 6. offline fallback
+        target = naming.clean_offline(path, analysis)
+        if target is not None:
+            plans.append(
+                _Plan(
+                    _plan_action(path, target),
+                    method="offline",
+                    verified=False,
+                    title=analysis.offline_title,
+                    year=analysis.offline_year,
+                )
+            )
+            continue
+
+        reason = "needs TMDB (no API key)" if not has_key else "no confident match"
+        plans.append(_Plan(FileAction("rename", path, None, "skipped", reason)))
+
+    actions = [plan.action for plan in plans]
+    planned = [plan for plan in plans if plan.action.status == "planned"]
+
+    if dry_run:
+        return RenameOutcome(actions, used_tmdb=searched, api_key=api_key)
+
+    if confirm is not None and planned and confirm([p.action for p in planned]) is False:
+        for plan in planned:
+            plan.action.status = "cancelled"
+        return RenameOutcome(actions, used_tmdb=searched, api_key=api_key)
+
+    for plan in planned:
+        source = plan.action.source
+        target = plan.action.target
+        assert target is not None
+        source.rename(target)
+        plan.action.status = "done"
+        _persist_movie(plan, target, client)
+
+    return RenameOutcome(actions, used_tmdb=searched, api_key=api_key)
+
+
+def _plan_action(source: Path, target: Path) -> FileAction:
+    action = FileAction("rename", source, target)
+    if target == source:
+        action.status = "unchanged"
+    elif target.exists() and not _same_file(source, target):
+        action.status = "skipped"
+        action.reason = "target exists"
+    else:
+        action.status = "planned"
+    return action
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return left.samefile(right)
+    except OSError:
+        return False
+
+
+def _persist_movie(plan: _Plan, target: Path, client: "tmdb.TmdbClient | None") -> None:
+    old = storage.get_movie_by_path(plan.action.source)
+    now = _now()
+
+    record: dict = {}
+    if plan.match is not None and plan.match.tmdb_id and client is not None:
+        try:
+            record.update(tmdb.parse_details(client.movie_details(plan.match.tmdb_id)))
+        except tmdb.TmdbError:
+            record = {}
+
+    record.update(
+        {
+            "path": str(target),
+            "current_name": target.name,
+            "renamed_from": plan.action.source.name,
+            "source_name": (old or {}).get("source_name") or plan.action.source.name,
+            "title": plan.title,
+            "year": plan.year,
+            "match": _match_block(plan),
+            "updated_at": now,
+        }
+    )
+
+    if old:
+        record.setdefault("id", old.get("id"))
+        record.setdefault("created_at", old.get("created_at", now))
+        if old.get("path") and old["path"] != str(target):
+            storage.remove_movie(old["path"])
+    else:
+        record.setdefault("id", str(uuid4()))
+        record.setdefault("created_at", now)
+
+    storage.upsert_movie(record)
+
+
+def _match_block(plan: _Plan) -> dict:
+    if plan.match is not None:
+        return {
+            "query": plan.match.candidate.title,
+            "year_query": plan.match.candidate.year,
+            "score": round(plan.match.score, 3),
+            "method": "tmdb",
+            "verified": True,
+        }
+    if plan.match_meta is not None:
+        return plan.match_meta
+    return {
+        "query": plan.title,
+        "year_query": plan.year,
+        "score": None,
+        "method": plan.method or "offline",
+        "verified": plan.verified,
+    }
+
+
+def enrich_movie(
+    folder: str | Path | None = None, *, refresh: bool = False
+) -> list[FileAction]:
+    """Fill in TMDB metadata for stored movies that lack a verified match.
+
+    With ``refresh`` a movie that already has a ``tmdb_id`` is re-fetched too.
+    Movies are skipped (with a reason) when no API key is configured.
+    """
+    client = tmdb.TmdbClient.from_config()
+    max_year = models.max_movie_year()
+    scope = None
+    if folder is not None:
+        scope = str(get_media_path("movies", str(folder)))
+
+    actions: list[FileAction] = []
+    for movie in storage.load_movies_data()["movies"]:
+        path = movie.get("path") or movie.get("current_name") or movie.get("title") or "?"
+        if scope is not None and not str(path).startswith(scope):
+            continue
+
+        verified = (movie.get("match") or {}).get("verified")
+        wants_refresh = refresh and movie.get("tmdb_id")
+        if verified and not wants_refresh:
+            continue
+
+        source = Path(path)
+        if client is None:
+            actions.append(
+                FileAction("update", source, None, "skipped", "needs TMDB (no API key)")
+            )
+            continue
+
+        analysis = naming.analyze(Path(movie.get("current_name") or source.name))
+        title = movie.get("title") or analysis.offline_title
+        year = movie.get("year") or analysis.offline_year
+        cands: list[Candidate] = []
+        if title:
+            cands.append(Candidate(title=title, year=year, rank=0, origin="stored"))
+        cands.extend(candidates.build_candidates(analysis))
+
+        try:
+            match = matching.evaluate(cands, client.search_movie, max_year=max_year)
+        except tmdb.TmdbError as error:
+            actions.append(FileAction("update", source, None, "skipped", str(error)))
+            continue
+
+        if match is None or not match.tmdb_id:
+            actions.append(
+                FileAction("update", source, None, "skipped", "no confident match")
+            )
+            continue
+
+        try:
+            details = tmdb.parse_details(client.movie_details(match.tmdb_id))
+        except tmdb.TmdbError as error:
+            actions.append(FileAction("update", source, None, "skipped", str(error)))
+            continue
+
+        record = {**movie, **details}
+        record["path"] = str(path)
+        record["title"] = movie.get("title") or details.get("title")
+        record["year"] = movie.get("year") or details.get("year")
+        record["match"] = {
+            "query": match.candidate.title,
+            "year_query": match.candidate.year,
+            "score": round(match.score, 3),
+            "method": "tmdb",
+            "verified": True,
+        }
+        record["updated_at"] = _now()
+        storage.upsert_movie(record)
+        actions.append(FileAction("update", source, source, "done"))
 
     return actions
 
 
-def identify_movie(file_path: Path, refresh: bool = False) -> tuple[dict | None, str]:
-    candidate = parse_movie_candidate(file_path)
-    if not candidate:
-        return None, "could not parse filename"
-
-    metadata, reason = lookup_movie(candidate["title"], candidate.get("year"), refresh=refresh)
-    if not metadata:
-        return None, reason or "metadata not found"
-
-    match_error = validate_movie_match(candidate, metadata)
-    if match_error:
-        return None, match_error
-
-    return {
-        "id": str(uuid4()),
-        "path": str(file_path),
-        "source_name": file_path.name,
-        "title": metadata["title"],
-        "year": metadata["year"],
-        "tmdb_id": metadata.get("tmdb_id"),
-        "original_title": metadata.get("original_title"),
-        "release_date": metadata.get("release_date"),
-        "overview": metadata.get("overview", ""),
-        "runtime": metadata.get("runtime"),
-        "genres": metadata.get("genres", []),
-        "poster_path": metadata.get("poster_path"),
-        "similar": metadata.get("similar", []),
-        "matched_query": candidate["title"],
-        "matched_year": candidate.get("year"),
-        "match_score": metadata.get("match_score"),
-        "token_overlap": metadata.get("token_overlap"),
-        "updated_at": _now(),
-    }, ""
-
-
-def parse_movie_candidate(file_path: Path) -> dict | None:
-    stem = file_path.stem
-    ready = MOVIE_READY_PATTERN.match(stem)
-    if ready:
-        return {
-            "title": ready.group("title").replace("_", " "),
-            "year": int(ready.group("year")),
-        }
-
-    year = None
-    match = re.search(r"(19|20)\d{2}", stem)
-    if match:
-        year = int(match.group(0))
-        stem = f"{stem[:match.start()]} {stem[match.end():]}"
-
-    title = re.sub(r"[._\-]+", " ", stem)
-    title = re.sub(r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}", " ", title)
-    title = re.sub(r"\s+", " ", title).strip()
-    if not title:
-        return None
-
-    return {"title": title, "year": year}
-
-
-def lookup_movie(
-    title: str,
-    year: int | None = None,
-    refresh: bool = False,
-) -> tuple[dict | None, str]:
-    api_key = os.getenv("TMDB_API_KEY")
-    if not api_key:
-        return None, "TMDB_API_KEY is not configured"
-
-    last_reason = ""
-    for query in _movie_search_queries(title):
-        search = _tmdb_get(
-            "search/movie",
-            {
-                "query": query,
-                **({"year": str(year)} if year else {}),
-            },
-            api_key,
-        )
-        results = search.get("results", [])
-        if not results:
-            last_reason = "metadata not found"
-            continue
-
-        best, reason = _best_movie_result(title, year, results)
-        if best:
-            break
-
-        last_reason = reason
-    else:
-        return None, last_reason or "metadata not found"
-
-    details = _tmdb_get(
-        f"movie/{best['id']}",
-        {"append_to_response": "external_ids,recommendations"},
-        api_key,
-    )
-    release_date = details.get("release_date") or best.get("release_date") or ""
-    similar = details.get("recommendations", {}).get("results", [])
-    return {
-        "tmdb_id": details.get("id") or best.get("id"),
-        "title": details.get("title") or best.get("title") or title,
-        "original_title": details.get("original_title") or best.get("original_title"),
-        "year": int(release_date[:4]) if release_date[:4].isdigit() else year or "????",
-        "release_date": release_date,
-        "overview": details.get("overview") or best.get("overview") or "",
-        "runtime": details.get("runtime"),
-        "genres": [genre["name"] for genre in details.get("genres", [])],
-        "poster_path": details.get("poster_path") or best.get("poster_path"),
-        "imdb_id": details.get("external_ids", {}).get("imdb_id"),
-        "match_score": best.get("_match_score"),
-        "token_overlap": best.get("_token_overlap"),
-        "similar": [
-            {
-                "title": movie.get("title"),
-                "release_date": movie.get("release_date"),
-            }
-            for movie in similar
-            if movie.get("title")
-        ],
-    }, ""
+# --------------------------------------------------------------------------
+# notes / links (unchanged)
+# --------------------------------------------------------------------------
 
 
 def generate_movie_notes(output: str) -> list[FileAction]:
@@ -337,7 +574,9 @@ def movie_links(recommended: bool = False) -> list[tuple[str, str, str]]:
     for movie in movies:
         for similar in movie.get("similar", []):
             title = similar.get("title", "")
-            year = _year_from_release_date(similar.get("release_date"))
+            year = similar.get("year") or _year_from_release_date(
+                similar.get("release_date")
+            )
             key = (title.lower(), str(year))
             if not title or key in owned or key in seen:
                 continue
@@ -348,29 +587,9 @@ def movie_links(recommended: bool = False) -> list[tuple[str, str, str]]:
     return links
 
 
-def validate_movie_match(candidate: dict, metadata: dict) -> str | None:
-    """Return a skip reason when TMDb metadata is not a strong filename match."""
-    candidate_year = candidate.get("year")
-    metadata_year = metadata.get("year")
-    if candidate_year and metadata_year != candidate_year:
-        return f"year mismatch: {candidate_year} != {metadata_year}"
-
-    candidate_title = candidate["title"]
-    metadata_title = metadata.get("title") or ""
-    similarity = _title_similarity(candidate_title, metadata_title)
-    overlap = _token_overlap(candidate_title, metadata_title)
-    if similarity < MIN_TITLE_SIMILARITY and overlap < MIN_TOKEN_OVERLAP:
-        return (
-            "weak title match: "
-            f"{candidate_title!r} -> {metadata_title!r} "
-            f"score={similarity:.2f} overlap={overlap:.2f}"
-        )
-
-    discriminator_error = _validate_discriminators(candidate_title, metadata_title)
-    if discriminator_error:
-        return discriminator_error
-
-    return None
+# --------------------------------------------------------------------------
+# series (unchanged)
+# --------------------------------------------------------------------------
 
 
 def rename_series_library(
@@ -543,173 +762,9 @@ def _build_episode_name(file_path: Path, series_name: str, episode: dict) -> str
     return f"{base}_{part}{file_path.suffix}"
 
 
-def _tmdb_get(endpoint: str, params: dict[str, str], api_key: str) -> dict:
-    params = {**params, "api_key": api_key}
-    url = f"{TMDB_API}/{endpoint}?{urllib.parse.urlencode(params)}"
-    request = urllib.request.Request(url, headers={"User-Agent": "ZelForge/0.1"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.loads(response.read().decode("utf-8"))
-
-
-def _movie_search_queries(title: str) -> list[str]:
-    queries = [title]
-    normalized = _normalize_title(title)
-    if normalized.endswith(" the movie"):
-        queries.append(title[: -len(" the movie")].strip())
-    elif normalized.endswith(" movie"):
-        queries.append(title[: -len(" movie")].strip())
-
-    seen = set()
-    unique_queries = []
-    for query in queries:
-        key = _normalize_title(query)
-        if key and key not in seen:
-            unique_queries.append(query)
-            seen.add(key)
-
-    return unique_queries
-
-
-def _best_movie_result(
-    title: str,
-    year: int | None,
-    results: list[dict],
-) -> tuple[dict | None, str]:
-    scored = []
-    rejected = []
-    for result in results:
-        result_title = result.get("title") or result.get("original_title") or ""
-        result_year = _year_from_release_date(result.get("release_date"))
-        if year and result_year != year:
-            rejected.append(
-                (result_title, result_year, f"year mismatch: {year} != {result_year}")
-            )
-            continue
-
-        similarity = _title_similarity(title, result_title)
-        overlap = _token_overlap(title, result_title)
-        discriminator_error = _validate_discriminators(title, result_title)
-        if discriminator_error:
-            rejected.append((result_title, result_year, discriminator_error))
-            continue
-
-        if similarity < MIN_TITLE_SIMILARITY and overlap < MIN_TOKEN_OVERLAP:
-            rejected.append(
-                (
-                    result_title,
-                    result_year,
-                    f"weak title match: score={similarity:.2f} overlap={overlap:.2f}",
-                )
-            )
-            continue
-
-        scored.append(
-            (
-                max(similarity, overlap),
-                result.get("popularity") or 0,
-                {
-                    **result,
-                    "_match_score": round(similarity, 3),
-                    "_token_overlap": round(overlap, 3),
-                },
-            )
-        )
-
-    if not scored:
-        if rejected:
-            title, result_year, reason = rejected[0]
-            return None, f"no safe metadata match: {title} ({result_year}) - {reason}"
-
-        return None, "metadata not found"
-
-    return sorted(scored, key=lambda item: (item[0], item[1]), reverse=True)[0][2], ""
-
-
-def _title_similarity(left: str, right: str) -> float:
-    return SequenceMatcher(None, _normalize_title(left), _normalize_title(right)).ratio()
-
-
-def _token_overlap(left: str, right: str) -> float:
-    left_tokens = set(_title_tokens(left))
-    right_tokens = set(_title_tokens(right))
-    if not left_tokens or not right_tokens:
-        return 0
-
-    return len(left_tokens & right_tokens) / max(len(left_tokens), len(right_tokens))
-
-
-def _validate_discriminators(left: str, right: str) -> str | None:
-    left_discriminators = _title_discriminators(left)
-    right_discriminators = _title_discriminators(right)
-    if left_discriminators != right_discriminators:
-        return (
-            "title marker mismatch: "
-            f"{sorted(left_discriminators)} != {sorted(right_discriminators)}"
-        )
-
-    return None
-
-
-def _normalize_title(value: str) -> str:
-    normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
-    normalized = normalized.lower()
-    normalized = normalized.replace("&", " and ")
-    normalized = normalized.replace("'", "").replace("’", "")
-    normalized = re.sub(r"[^a-z0-9]+", " ", normalized)
-    return re.sub(r"\s+", " ", normalized).strip()
-
-
-def _title_tokens(value: str) -> list[str]:
-    return [token for token in _normalize_title(value).split() if token]
-
-
-def _title_discriminators(value: str) -> set[str]:
-    tokens = _title_tokens(value)
-    discriminators = set()
-    consumed_indexes = set()
-    roman = {
-        "i": "1",
-        "ii": "2",
-        "iii": "3",
-        "iv": "4",
-        "v": "5",
-        "vi": "6",
-        "vii": "7",
-        "viii": "8",
-        "ix": "9",
-        "x": "10",
-    }
-    number_words = {
-        "one": "1",
-        "two": "2",
-        "three": "3",
-        "four": "4",
-        "five": "5",
-        "six": "6",
-        "seven": "7",
-        "eight": "8",
-        "nine": "9",
-        "ten": "10",
-    }
-
-    for index, token in enumerate(tokens[:-1]):
-        next_token = tokens[index + 1]
-        if token in {"part", "episode", "chapter"} and (
-            next_token.isdigit() or next_token in roman or next_token in number_words
-        ):
-            number = (
-                next_token
-                if next_token.isdigit()
-                else roman.get(next_token, number_words.get(next_token, next_token))
-            )
-            discriminators.add(f"{token}:{number}")
-            consumed_indexes.add(index + 1)
-
-    for index, token in enumerate(tokens):
-        if index not in consumed_indexes and token.isdigit():
-            discriminators.add(token)
-
-    return discriminators
+# --------------------------------------------------------------------------
+# small shared helpers (unchanged)
+# --------------------------------------------------------------------------
 
 
 def _movie_note(movie: dict) -> str:
@@ -720,8 +775,8 @@ def _movie_note(movie: dict) -> str:
     poster = f"https://image.tmdb.org/t/p/original{poster_path}" if poster_path else ""
     similar = movie.get("similar", [])
     similar_lines = [
-        f"- [[{clean_name_part(item['title'])}_({_year_from_release_date(item.get('release_date'))})|"
-        f"{item['title']} ({_year_from_release_date(item.get('release_date'))})]]"
+        f"- [[{clean_name_part(item['title'])}_({item.get('year') or _year_from_release_date(item.get('release_date'))})|"
+        f"{item['title']} ({item.get('year') or _year_from_release_date(item.get('release_date'))})]]"
         for item in similar
         if item.get("title")
     ]

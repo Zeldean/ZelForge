@@ -69,6 +69,57 @@ def upsert_movie(movie: dict[str, Any]) -> dict[str, Any]:
     return movie
 
 
+def get_movie_by_path(path: str | Path) -> dict[str, Any] | None:
+    """Return the stored movie whose ``path`` matches, or ``None``."""
+    target = str(Path(path).expanduser())
+    for movie in load_movies_data()["movies"]:
+        if movie.get("path") == target or movie.get("path") == str(path):
+            return movie
+    return None
+
+
+def find_movie(ref: str) -> dict[str, Any] | None:
+    """Find one stored movie by, in order: exact path, ``tmdb_id``, title substring.
+
+    Raises ``ValueError`` when a title substring matches more than one movie.
+    """
+    movies = load_movies_data()["movies"]
+    expanded = str(Path(ref).expanduser())
+    for movie in movies:
+        if movie.get("path") in (ref, expanded):
+            return movie
+
+    for movie in movies:
+        if movie.get("tmdb_id") is not None and str(movie["tmdb_id"]) == ref:
+            return movie
+
+    needle = ref.casefold()
+    matches = [
+        movie for movie in movies if needle in (movie.get("title") or "").casefold()
+    ]
+    if len(matches) > 1:
+        names = ", ".join(
+            f"{movie.get('title', '?')} ({movie.get('year') or '????'})"
+            for movie in matches
+        )
+        raise ValueError(f"ref matches {len(matches)} movies: {names}")
+    return matches[0] if matches else None
+
+
+def remove_movie(ref: str) -> dict[str, Any] | None:
+    """Delete a stored movie by path or ``tmdb_id``. Returns the removed record."""
+    data = load_movies_data()
+    movies = data["movies"]
+    for index, movie in enumerate(movies):
+        if movie.get("path") == ref or (
+            movie.get("tmdb_id") is not None and str(movie["tmdb_id"]) == ref
+        ):
+            removed = movies.pop(index)
+            save_movies_data(data)
+            return removed
+    return None
+
+
 def _make_movies_data() -> dict[str, Any]:
     data = get_meta(SCHEMA_VERSION, "ZelForge movie metadata.")
     data["movies"] = []

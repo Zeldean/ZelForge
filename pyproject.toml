@@ -13,6 +13,9 @@ dependencies = [
   "textual>=8.2",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
 [project.scripts]
 zel = "zelforge.cli:cli"
 zelforge = "zelforge.cli:cli"
@@ -28,3 +31,7 @@ zelsandbox = "zelforge.module.sandbox.cli:cli"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
