@@ -43,6 +43,17 @@ def test_init_media_creates_dirs_and_config(tmp_path):
     assert result["status"] == "success"
 
 
+def test_init_creates_series_store_and_status_counts_zero():
+    storage.init()
+
+    assert storage.get_series_path().exists()
+    assert storage.load_series_data()["series"] == []
+
+    data = service.media_status()
+    assert data["series_count"] == 0
+    assert data["series_path"] == storage.get_series_path()
+
+
 def test_set_api_key_valid_is_stored(monkeypatch):
     monkeypatch.setattr(
         service.tmdb,

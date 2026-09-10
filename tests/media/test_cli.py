@@ -105,3 +105,33 @@ def test_movies_help_lists_new_commands():
     assert "rename" in result.output
     assert "show" in result.output
     assert "enrich" in result.output
+
+
+def test_series_rename_dry_run_previews_without_touching_disk(tmp_path):
+    tree = tmp_path / "Shows"
+    episode = tree / "Breaking Bad (2008)" / "Season 1" / "Breaking.Bad.S01E01.mkv"
+    episode.parent.mkdir(parents=True)
+    episode.write_bytes(b"x")
+
+    result = runner.invoke(
+        cli, ["series", "rename", "--path", str(tree), "--dry-run"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Breaking_Bad" in result.output
+    assert "would rename:" in result.output
+    assert "To rename:" in result.output
+    assert episode.exists()
+
+
+def test_series_show_unknown_ref_errors():
+    result = runner.invoke(cli, ["series", "show", "definitely-not-a-series"])
+    assert result.exit_code != 0
+
+
+def test_series_help_lists_new_commands():
+    result = runner.invoke(cli, ["series", "--help"])
+    assert result.exit_code == 0
+    assert "list" in result.output
+    assert "show" in result.output
+    assert "enrich" in result.output

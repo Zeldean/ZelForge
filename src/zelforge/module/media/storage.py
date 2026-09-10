@@ -20,10 +20,16 @@ def get_movies_path() -> Path:
     return get_media_state_dir() / "movies.json"
 
 
+def get_series_path() -> Path:
+    return get_media_state_dir() / "series.json"
+
+
 def init() -> dict[str, Any]:
     ensure_dir(get_media_state_dir())
     if not get_movies_path().exists():
         write_json(get_movies_path(), _make_movies_data())
+    if not get_series_path().exists():
+        write_json(get_series_path(), _make_series_data())
 
     return {"status": "success"}
 
@@ -123,6 +129,106 @@ def remove_movie(ref: str) -> dict[str, Any] | None:
 def _make_movies_data() -> dict[str, Any]:
     data = get_meta(SCHEMA_VERSION, "ZelForge movie metadata.")
     data["movies"] = []
+    return data
+
+
+# --------------------------------------------------------------------------
+# series.json CRUD (mirrors the movie functions above)
+# --------------------------------------------------------------------------
+
+
+def load_series_data() -> dict[str, Any]:
+    data = read_json(get_series_path())
+    if data is None:
+        init()
+        data = read_json(get_series_path())
+
+    data.setdefault("series", [])
+    return data
+
+
+def save_series_data(data: dict[str, Any]) -> dict[str, Any]:
+    data.setdefault("series", [])
+    data["updated_at"] = _now()
+    write_json(get_series_path(), data)
+    return data
+
+
+def upsert_series(series: dict[str, Any]) -> dict[str, Any]:
+    data = load_series_data()
+    records = data["series"]
+    for index, existing in enumerate(records):
+        if existing.get("path") == series.get("path") or (
+            existing.get("tmdb_id")
+            and series.get("tmdb_id")
+            and existing.get("tmdb_id") == series.get("tmdb_id")
+        ):
+            records[index] = {**existing, **series, "updated_at": _now()}
+            save_series_data(data)
+            return records[index]
+
+    now = _now()
+    series.setdefault("created_at", now)
+    series.setdefault("updated_at", now)
+    records.append(series)
+    save_series_data(data)
+    return series
+
+
+def get_series_by_path(path: str | Path) -> dict[str, Any] | None:
+    """Return the stored series whose ``path`` matches, or ``None``."""
+    target = str(Path(path).expanduser())
+    for series in load_series_data()["series"]:
+        if series.get("path") == target or series.get("path") == str(path):
+            return series
+    return None
+
+
+def find_series(ref: str) -> dict[str, Any] | None:
+    """Find one stored series by, in order: exact path, ``tmdb_id``, title substring.
+
+    Raises ``ValueError`` when a title substring matches more than one series.
+    """
+    records = load_series_data()["series"]
+    expanded = str(Path(ref).expanduser())
+    for series in records:
+        if series.get("path") in (ref, expanded):
+            return series
+
+    for series in records:
+        if series.get("tmdb_id") is not None and str(series["tmdb_id"]) == ref:
+            return series
+
+    needle = ref.casefold()
+    matches = [
+        series for series in records if needle in (series.get("title") or "").casefold()
+    ]
+    if len(matches) > 1:
+        names = ", ".join(
+            f"{series.get('title', '?')} ({series.get('year') or '????'})"
+            for series in matches
+        )
+        raise ValueError(f"ref matches {len(matches)} series: {names}")
+    return matches[0] if matches else None
+
+
+def remove_series(ref: str) -> dict[str, Any] | None:
+    """Delete a stored series by path or ``tmdb_id``. Returns the removed record."""
+    data = load_series_data()
+    records = data["series"]
+    for index, series in enumerate(records):
+        if series.get("path") == ref or (
+            series.get("tmdb_id") is not None and str(series["tmdb_id"]) == ref
+        ):
+            removed = records.pop(index)
+            save_series_data(data)
+            return removed
+    return None
+
+
+def _make_series_data() -> dict[str, Any]:
+    data = get_meta(SCHEMA_VERSION, "ZelForge series metadata.")
+    data["series"] = []
     return data
 
 

@@ -12,7 +12,17 @@ from uuid import uuid4
 
 from zelforge.core import config
 
-from . import candidates, matching, models, naming, storage, tmdb
+from . import (
+    candidates,
+    matching,
+    models,
+    naming,
+    series_candidates,
+    series_matching,
+    series_naming,
+    storage,
+    tmdb,
+)
 from .models import (
     MEDIA_DIRS,
     Candidate,
@@ -35,6 +45,15 @@ class FileAction:
 @dataclass
 class RenameOutcome:
     """Result of a movie-rename run."""
+
+    actions: list[FileAction]
+    used_tmdb: bool
+    api_key: ApiKeyInfo
+
+
+@dataclass
+class SeriesRenameOutcome:
+    """Result of a series-rename run."""
 
     actions: list[FileAction]
     used_tmdb: bool
@@ -139,6 +158,11 @@ def media_status() -> dict:
         len(storage.load_movies_data()["movies"]) if movies_path.exists() else 0
     )
 
+    series_path = storage.get_series_path()
+    series_count = (
+        len(storage.load_series_data()["series"]) if series_path.exists() else 0
+    )
+
     paths = [
         {
             "key": path_key,
@@ -152,6 +176,8 @@ def media_status() -> dict:
         "state_dir": storage.get_media_state_dir(),
         "movies_path": movies_path,
         "movie_count": movie_count,
+        "series_path": series_path,
+        "series_count": series_count,
         "api_key": api_key,
         "paths": paths,
     }
@@ -175,6 +201,11 @@ def set_api_key(key: str) -> ApiKeyInfo:
 def find_movie(ref: str) -> dict | None:
     """Look up one stored movie by path, tmdb_id, or title substring."""
     return storage.find_movie(ref)
+
+
+def find_series(ref: str) -> dict | None:
+    """Look up one stored series by path, tmdb_id, or title substring."""
+    return storage.find_series(ref)
 
 
 # --------------------------------------------------------------------------
@@ -588,178 +619,521 @@ def movie_links(recommended: bool = False) -> list[tuple[str, str, str]]:
 
 
 # --------------------------------------------------------------------------
-# series (unchanged)
+# series rename pipeline (Layer 1 offline structure -> Layer 2 TMDB name)
 # --------------------------------------------------------------------------
+
+
+@dataclass
+class _SeriesPlan:
+    folder: Path  # current on-disk series folder
+    analysis: series_naming.SeriesFolderAnalysis
+    clean_base: str
+    method: str  # "offline" | "tmdb"
+    match: series_matching.ScoredMatch | None
+    existing: dict | None
+    reused: bool  # rebuilt from a stored verified record, no fresh lookup
+    folder_action: FileAction
+    season_actions: list[tuple[FileAction, int]]
+    move_actions: list[tuple[FileAction, series_naming.EpisodeFile]]
+    # (action, season, current filename, target filename)
+    episode_actions: list[tuple[FileAction, int, str, str]]
+
+    def all_actions(self) -> list[FileAction]:
+        out = [self.folder_action]
+        out.extend(action for action, _ in self.season_actions)
+        out.extend(action for action, _ in self.move_actions)
+        out.extend(action for action, *_ in self.episode_actions)
+        return out
 
 
 def rename_series_library(
     folder: str | Path | None = None,
+    *,
     dry_run: bool = False,
+    refresh: bool = False,
+    offline: bool = False,
     fix_structure: bool = False,
-) -> list[FileAction]:
+    confirm: Callable[[list[FileAction]], bool] | None = None,
+) -> SeriesRenameOutcome:
+    """Rename series folders: Layer 1 (offline structure) then Layer 2 (TMDB name).
+
+    Episode ``SxxExx`` numbers come only from the filename -- TMDB supplies the
+    canonical *series name* and stored metadata, never episode numbering. Two
+    phases: plan (disk untouched) -> ``confirm([planned])`` -> apply. ``dry_run``
+    plans without touching disk or the store. ``offline`` skips the network and
+    bases every name on the folder.
+    """
     root = get_media_path("shows", str(folder) if folder else None)
     _require_dir(root)
-    actions = []
-    for series_folder in sorted(path for path in root.iterdir() if path.is_dir()):
-        actions.extend(
-            clean_single_series_folder(
-                series_folder,
-                dry_run=dry_run,
-                fix_structure=fix_structure,
+
+    client = None if offline else tmdb.TmdbClient.from_config()
+    api_key = (
+        ApiKeyInfo(ApiKeyStatus.MISSING, "none", "")
+        if offline
+        else tmdb.check_api_key()
+    )
+    max_year = models.max_movie_year()
+    searched = False
+
+    plans: list[_SeriesPlan] = []
+    for series_folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        analysis = series_naming.analyze(series_folder)
+        existing = storage.get_series_by_path(series_folder)
+
+        match: series_matching.ScoredMatch | None = None
+        reused = False
+        if (
+            existing
+            and (existing.get("match") or {}).get("verified")
+            and not refresh
+            and existing.get("title")
+        ):
+            base = existing["title"]
+            method = "tmdb"
+            reused = True
+        elif client is not None:
+            cands = series_candidates.build_series_candidates(analysis)
+            if cands:
+                try:
+                    searched = True
+                    match = series_matching.evaluate_series(
+                        cands, client.search_tv, max_year=max_year
+                    )
+                except tmdb.TmdbError:
+                    match = None
+            if match is not None:
+                base = match.title
+                method = "tmdb"
+            else:
+                base = series_naming.clean_offline_name(analysis)
+                method = "offline"
+        else:
+            base = series_naming.clean_offline_name(analysis)
+            method = "offline"
+
+        clean_base = models.clean_name_part(base)
+        (
+            folder_action,
+            season_actions,
+            move_actions,
+            episode_actions,
+        ) = _plan_series(analysis, clean_base, fix_structure=fix_structure)
+        plans.append(
+            _SeriesPlan(
+                folder=series_folder,
+                analysis=analysis,
+                clean_base=clean_base,
+                method=method,
+                match=match,
+                existing=existing,
+                reused=reused,
+                folder_action=folder_action,
+                season_actions=season_actions,
+                move_actions=move_actions,
+                episode_actions=episode_actions,
             )
         )
-    return actions
+
+    all_actions = [action for plan in plans for action in plan.all_actions()]
+
+    if dry_run:
+        return SeriesRenameOutcome(all_actions, used_tmdb=searched, api_key=api_key)
+
+    planned = [action for action in all_actions if action.status == "planned"]
+    if confirm is not None and planned and confirm(planned) is False:
+        for action in planned:
+            action.status = "cancelled"
+        return SeriesRenameOutcome(all_actions, used_tmdb=searched, api_key=api_key)
+
+    for plan in plans:
+        final_folder = _apply_series(plan)
+        _persist_series(
+            final_folder,
+            plan.analysis,
+            plan.clean_base,
+            plan.method,
+            plan.match,
+            plan.existing,
+            reused=plan.reused,
+            client=client,
+        )
+
+    return SeriesRenameOutcome(all_actions, used_tmdb=searched, api_key=api_key)
 
 
-def clean_single_series_folder(
-    series_folder: Path,
-    dry_run: bool = False,
-    fix_structure: bool = False,
-) -> list[FileAction]:
-    actions = []
-    normalized_series = _safe_rename(
-        series_folder,
-        clean_name_part(series_folder.name),
-        dry_run=dry_run,
-    )
-    actions.append(normalized_series)
-    if normalized_series.target and normalized_series.status == "done":
-        series_folder = normalized_series.target
+def _plan_series(
+    analysis: series_naming.SeriesFolderAnalysis,
+    clean_base: str,
+    *,
+    fix_structure: bool,
+) -> tuple[
+    FileAction,
+    list[tuple[FileAction, int]],
+    list[tuple[FileAction, series_naming.EpisodeFile]],
+    list[tuple[FileAction, int, str, str]],
+]:
+    """Plan every action for one series folder. No disk writes.
 
-    actions.extend(_normalize_season_folders(series_folder, dry_run=dry_run))
-    if fix_structure:
-        actions.extend(_move_root_episodes(series_folder, dry_run=dry_run))
-        actions.extend(_normalize_season_folders(series_folder, dry_run=dry_run))
+    Targets are shown against the *future* parent path, but ``action.source``
+    stays the real current path.
+    """
+    folder = analysis.folder
+    target_folder = folder.with_name(clean_base)
+    if target_folder == folder:
+        folder_action = FileAction("rename", folder, folder, "unchanged")
+        future = folder
+    elif target_folder.exists() and not _same_file(folder, target_folder):
+        folder_action = FileAction(
+            "rename", folder, target_folder, "skipped", "target exists"
+        )
+        future = folder
+    else:
+        folder_action = FileAction("rename", folder, target_folder, "planned")
+        future = target_folder
 
-    actions.extend(_rename_episode_files(series_folder, dry_run=dry_run))
-    return [action for action in actions if action.status != "unchanged"]
-
-
-def _normalize_season_folders(series_folder: Path, dry_run: bool) -> list[FileAction]:
-    actions = []
-    for item in sorted(path for path in series_folder.iterdir() if path.is_dir()):
-        season = _season_from_folder(item.name)
-        if season is None:
-            continue
-
-        actions.append(_safe_rename(item, f"Season_{season:02d}", dry_run=dry_run))
-
-    return actions
-
-
-def _move_root_episodes(series_folder: Path, dry_run: bool) -> list[FileAction]:
-    actions = []
-    for item in sorted(path for path in series_folder.iterdir() if is_video_file(path)):
-        season = _season_from_filename(item.name)
-        if season is None:
-            continue
-
-        destination = series_folder / f"Season_{season:02d}"
-        target = destination / item.name
-        action = FileAction("move", item, target)
-        if not dry_run:
-            destination.mkdir(parents=True, exist_ok=True)
-            item.rename(target)
-            action.status = "done"
-        actions.append(action)
-
-    return actions
-
-
-def _rename_episode_files(series_folder: Path, dry_run: bool) -> list[FileAction]:
-    actions = []
-    for season_folder in sorted(path for path in series_folder.iterdir() if path.is_dir()):
-        season = _season_from_folder(season_folder.name)
-        if season is None:
-            continue
-
-        for file_path in sorted(path for path in season_folder.iterdir() if is_video_file(path)):
-            episode = _episode_from_filename(file_path.name, folder_season=season)
-            if not episode:
-                continue
-
-            target = file_path.with_name(
-                _build_episode_name(file_path, series_folder.name, episode)
+    season_actions: list[tuple[FileAction, int]] = []
+    season_targets: dict[int, Path] = {}
+    for season, season_folder in sorted(analysis.season_folders.items()):
+        canonical = f"Season_{season:02d}"
+        display_target = future / canonical
+        if season_folder.name == canonical:
+            action = FileAction("rename", season_folder, display_target, "unchanged")
+            season_targets[season] = future / canonical
+        elif display_target.exists() and not _same_file(season_folder, display_target):
+            action = FileAction(
+                "rename", season_folder, display_target, "skipped", "target exists"
             )
-            actions.append(_safe_rename(file_path, target.name, dry_run=dry_run))
+            season_targets[season] = future / season_folder.name
+        else:
+            action = FileAction("rename", season_folder, display_target, "planned")
+            season_targets[season] = future / canonical
+        season_actions.append((action, season))
 
-    return actions
+    move_actions: list[tuple[FileAction, series_naming.EpisodeFile]] = []
+    moved_seasons: set[int] = set()
+    if fix_structure:
+        for episode in analysis.root_episode_files:
+            season_dir = future / f"Season_{episode.season:02d}"
+            action = FileAction(
+                "move", episode.path, season_dir / episode.path.name, "planned"
+            )
+            move_actions.append((action, episode))
+            moved_seasons.add(episode.season)
+            season_targets.setdefault(episode.season, season_dir)
+
+    episode_actions: list[tuple[FileAction, int, str, str]] = []
+    for season, episodes in sorted(analysis.season_episode_files.items()):
+        season_dir = season_targets.get(season, future / f"Season_{season:02d}")
+        for episode in episodes:
+            target_name = series_naming.episode_target_name(
+                clean_base, episode, episode.path.suffix
+            )
+            display_target = season_dir / target_name
+            if episode.path.name == target_name:
+                action = FileAction("rename", episode.path, display_target, "unchanged")
+            elif display_target.exists() and not _same_file(
+                episode.path, display_target
+            ):
+                action = FileAction(
+                    "rename", episode.path, display_target, "skipped", "target exists"
+                )
+            else:
+                action = FileAction("rename", episode.path, display_target, "planned")
+            episode_actions.append((action, season, episode.path.name, target_name))
+
+    for action, episode in move_actions:
+        target_name = series_naming.episode_target_name(
+            clean_base, episode, episode.path.suffix
+        )
+        if episode.path.name == target_name:
+            continue
+        season_dir = season_targets.get(
+            episode.season, future / f"Season_{episode.season:02d}"
+        )
+        rename_action = FileAction(
+            "rename",
+            season_dir / episode.path.name,
+            season_dir / target_name,
+            "planned",
+        )
+        episode_actions.append(
+            (rename_action, episode.season, episode.path.name, target_name)
+        )
+
+    return folder_action, season_actions, move_actions, episode_actions
 
 
-def _safe_rename(path: Path, new_name: str, dry_run: bool) -> FileAction:
-    target = path.with_name(new_name)
-    action = FileAction("rename", path, target)
-    if target == path:
-        action.status = "unchanged"
-    elif target.exists():
-        action.status = "skipped"
-        action.reason = "target exists"
-    elif not dry_run:
-        path.rename(target)
+def _apply_series(plan: _SeriesPlan) -> Path:
+    """Apply one planned series, recomputing child paths after each parent rename.
+
+    Order: series folder -> season folders -> fix_structure moves -> episodes.
+    Returns the final series-folder path.
+    """
+    folder = plan.folder
+    folder_action = plan.folder_action
+    if folder_action.status == "planned":
+        assert folder_action.target is not None
+        folder.rename(folder_action.target)
+        folder_action.status = "done"
+        current = folder_action.target
+    else:
+        current = folder
+
+    season_dirs: dict[int, Path] = {}
+    for action, season in plan.season_actions:
+        canonical = current / f"Season_{season:02d}"
+        source = current / action.source.name
+        if action.status == "planned":
+            if canonical.exists() and not _same_file(source, canonical):
+                action.status = "skipped"
+                action.reason = "target exists"
+                season_dirs[season] = source
+            else:
+                source.rename(canonical)
+                action.status = "done"
+                season_dirs[season] = canonical
+        elif action.status == "unchanged":
+            season_dirs[season] = canonical
+        else:  # skipped
+            season_dirs[season] = source
+
+    for action, episode in plan.move_actions:
+        if action.status != "planned":
+            continue
+        season_dir = season_dirs.get(
+            episode.season, current / f"Season_{episode.season:02d}"
+        )
+        season_dir.mkdir(parents=True, exist_ok=True)
+        source = current / episode.path.name
+        destination = season_dir / episode.path.name
+        if destination.exists() and not _same_file(source, destination):
+            action.status = "skipped"
+            action.reason = "target exists"
+            continue
+        source.rename(destination)
+        action.status = "done"
+        season_dirs.setdefault(episode.season, season_dir)
+
+    for action, season, current_name, target_name in plan.episode_actions:
+        if action.status != "planned":
+            continue
+        season_dir = season_dirs.get(season, current / f"Season_{season:02d}")
+        source = season_dir / current_name
+        destination = season_dir / target_name
+        if not source.exists():
+            action.status = "skipped"
+            action.reason = "source missing"
+            continue
+        if destination.exists() and not _same_file(source, destination):
+            action.status = "skipped"
+            action.reason = "target exists"
+            continue
+        source.rename(destination)
         action.status = "done"
 
-    return action
+    return current
 
 
-def _season_from_folder(folder_name: str) -> int | None:
-    match = re.search(
-        r"(?i)(?:^|[._\-\s])(?:season|s)[\s._-]*0*(\d{1,2})(?=$|[._\-\s])",
-        folder_name.strip(),
-    )
-    if not match:
-        return None
+def _persist_series(
+    final_folder: Path,
+    analysis: series_naming.SeriesFolderAnalysis,
+    clean_base: str,
+    method: str,
+    match: series_matching.ScoredMatch | None,
+    existing: dict | None,
+    *,
+    reused: bool,
+    client: "tmdb.TmdbClient | None",
+) -> None:
+    now = _now()
+    original_name = analysis.folder.name
+    seasons_on_disk = sorted(analysis.season_episode_files)
+    episode_count = sum(
+        len(episodes) for episodes in analysis.season_episode_files.values()
+    ) + len(analysis.root_episode_files)
 
-    season = int(match.group(1))
-    return season if season > 0 else None
-
-
-def _season_from_filename(filename: str) -> int | None:
-    match = re.search(r"(?i)\bS\s*0*(\d{1,2})\s*[-_ ]?\s*E", Path(filename).stem)
-    return int(match.group(1)) if match else None
-
-
-def _episode_from_filename(filename: str, folder_season: int | None = None) -> dict | None:
-    stem = Path(filename).stem
-    patterns = [
-        re.compile(r"(?i)\bS\s*0*(\d{1,2})\s*[-_ ]?\s*E\s*0*(\d{1,3})(?:\s*[-_ ]?\s*E\s*0*(\d{1,3}))?\b"),
-        re.compile(r"(?i)\bE\s*0*(\d{1,3})(?:\s*[-_ ]?\s*E\s*0*(\d{1,3}))?\b"),
-        re.compile(r"(?<!\d)(\d{1,3})(?!\d)\s*$"),
-        re.compile(r"(?:^|[\s._-])0*(\d{1,3})(?=$|[\s._-])"),
-        re.compile(r"^\s*0*(\d{1,3})(?=$|[^0-9])"),
-    ]
-    for index, pattern in enumerate(patterns):
-        match = pattern.search(stem)
-        if not match:
-            continue
-
-        if index == 0:
-            season = int(match.group(1))
-            episode = int(match.group(2))
-            end_episode = int(match.group(3)) if match.group(3) else None
-        else:
-            if folder_season is None:
-                continue
-            season = folder_season
-            episode = int(match.group(1))
-            end_episode = int(match.group(2)) if index == 1 and match.group(2) else None
-
-        return {
-            "season": season,
-            "episode": episode,
-            "end_episode": end_episode,
-            "is_range": end_episode is not None,
+    record: dict = {}
+    verified = False
+    if reused and existing and existing.get("match"):
+        match_block = dict(existing["match"])
+        verified = bool(match_block.get("verified"))
+        title = existing.get("title") or _spaced_name(clean_base)
+        year = existing.get("year") or analysis.year_hint
+    elif match is not None:
+        verified = bool(match.verified)
+        if match.tmdb_id and client is not None and verified:
+            try:
+                record.update(tmdb.parse_tv_details(client.tv_details(match.tmdb_id)))
+            except tmdb.TmdbError:
+                record = {}
+            else:
+                # A season the show does not have on TMDB (common for anime /
+                # mismatched numbering) must not wipe the details we just got.
+                seasons: list[dict] = []
+                for season in seasons_on_disk:
+                    try:
+                        seasons.append(
+                            tmdb.parse_tv_season(
+                                client.tv_season(match.tmdb_id, season)
+                            )
+                        )
+                    except tmdb.TmdbError:
+                        continue
+                record["seasons"] = seasons
+        title = match.title or _spaced_name(clean_base)
+        year = record.get("year") or match.year or analysis.year_hint
+        match_block = {
+            "query": match.candidate.title,
+            "year_query": match.candidate.year,
+            "score": round(match.score, 3),
+            "method": method,
+            "verified": verified,
+        }
+    else:
+        title = _spaced_name(clean_base)
+        year = analysis.year_hint
+        match_block = {
+            "query": _spaced_name(clean_base),
+            "year_query": analysis.year_hint,
+            "score": None,
+            "method": method,
+            "verified": False,
         }
 
-    return None
+    record.update(
+        {
+            "path": str(final_folder),
+            "current_name": final_folder.name,
+            "renamed_from": original_name,
+            "source_name": (existing or {}).get("source_name") or original_name,
+            "title": title,
+            "year": year,
+            "match": match_block,
+            "local": {
+                "seasons_on_disk": seasons_on_disk,
+                "episode_files": episode_count,
+            },
+            "updated_at": now,
+        }
+    )
+
+    if existing:
+        record.setdefault("id", existing.get("id"))
+        record.setdefault("created_at", existing.get("created_at", now))
+        if existing.get("path") and existing["path"] != str(final_folder):
+            storage.remove_series(existing["path"])
+    else:
+        record.setdefault("id", str(uuid4()))
+        record.setdefault("created_at", now)
+
+    storage.upsert_series(record)
 
 
-def _build_episode_name(file_path: Path, series_name: str, episode: dict) -> str:
-    base = clean_name_part(series_name)
-    part = f"S{episode['season']:02d}E{episode['episode']:02d}"
-    if episode["is_range"]:
-        part = f"{part}-E{episode['end_episode']:02d}"
+def enrich_series(
+    folder: str | Path | None = None, *, refresh: bool = False
+) -> list[FileAction]:
+    """Fill in TMDB metadata for stored series that lack a verified match.
 
-    return f"{base}_{part}{file_path.suffix}"
+    With ``refresh`` a series that already has a ``tmdb_id`` is re-fetched too.
+    Series are skipped (with a reason) when no API key is configured.
+    """
+    client = tmdb.TmdbClient.from_config()
+    max_year = models.max_movie_year()
+    scope = None
+    if folder is not None:
+        scope = str(get_media_path("shows", str(folder)))
+
+    actions: list[FileAction] = []
+    for series in storage.load_series_data()["series"]:
+        path = (
+            series.get("path")
+            or series.get("current_name")
+            or series.get("title")
+            or "?"
+        )
+        if scope is not None and not str(path).startswith(scope):
+            continue
+
+        verified = (series.get("match") or {}).get("verified")
+        wants_refresh = refresh and series.get("tmdb_id")
+        if verified and not wants_refresh:
+            continue
+
+        source = Path(path)
+        if client is None:
+            actions.append(
+                FileAction("update", source, None, "skipped", "needs TMDB (no API key)")
+            )
+            continue
+
+        cands: list[Candidate] = []
+        seasons_on_disk = list((series.get("local") or {}).get("seasons_on_disk") or [])
+        if source.is_dir():
+            analysis = series_naming.analyze(source)
+            cands.extend(series_candidates.build_series_candidates(analysis))
+            if analysis.season_episode_files:
+                seasons_on_disk = sorted(analysis.season_episode_files)
+        if series.get("title"):
+            cands.insert(
+                0,
+                Candidate(
+                    title=series["title"],
+                    year=series.get("year"),
+                    rank=0,
+                    origin="stored",
+                ),
+            )
+
+        try:
+            match = series_matching.evaluate_series(
+                cands, client.search_tv, max_year=max_year
+            )
+        except tmdb.TmdbError as error:
+            actions.append(FileAction("update", source, None, "skipped", str(error)))
+            continue
+
+        if match is None or not match.tmdb_id:
+            actions.append(
+                FileAction("update", source, None, "skipped", "no confident match")
+            )
+            continue
+
+        try:
+            details = tmdb.parse_tv_details(client.tv_details(match.tmdb_id))
+        except tmdb.TmdbError as error:
+            actions.append(FileAction("update", source, None, "skipped", str(error)))
+            continue
+        seasons: list[dict] = []
+        for season in seasons_on_disk:
+            try:
+                seasons.append(
+                    tmdb.parse_tv_season(client.tv_season(match.tmdb_id, season))
+                )
+            except tmdb.TmdbError:
+                continue
+
+        record = {**series, **details}
+        record["path"] = str(path)
+        record["title"] = match.title or series.get("title") or details.get("name")
+        record["year"] = series.get("year") or details.get("year")
+        record["seasons"] = seasons
+        record["match"] = {
+            "query": match.candidate.title,
+            "year_query": match.candidate.year,
+            "score": round(match.score, 3),
+            "method": "tmdb",
+            "verified": True,
+        }
+        record["updated_at"] = _now()
+        storage.upsert_series(record)
+        actions.append(FileAction("update", source, source, "done"))
+
+    return actions
+
+
+def _spaced_name(clean_base: str) -> str:
+    """Turn a filesystem base name back into a spaced title guess."""
+    return " ".join(part for part in clean_base.replace("_", " ").split() if part)
 
 
 # --------------------------------------------------------------------------

@@ -287,3 +287,132 @@ def test_get_adds_api_key_and_returns_dict(monkeypatch):
     data = tmdb.TmdbClient(api_key="secret")._get("movie/42")
     assert data == {"id": 42}
     assert "api_key=secret" in captured["url"]
+
+
+# --- TV parsing ------------------------------------------------------
+
+
+def test_parse_tv_search_result_year_from_first_air_date():
+    parsed = tmdb.parse_tv_search_result(
+        {"id": 1396, "name": "Breaking Bad", "first_air_date": "2008-01-20",
+         "vote_count": 13000}
+    )
+    assert parsed["tmdb_id"] == 1396
+    assert parsed["name"] == "Breaking Bad"
+    assert parsed["year"] == 2008
+    assert parsed["first_air_date"] == "2008-01-20"
+
+
+def test_parse_tv_search_result_missing_first_air_date():
+    parsed = tmdb.parse_tv_search_result({"id": 2, "name": "Y"})
+    assert parsed["year"] is None
+    assert parsed["first_air_date"] is None
+    assert parsed["original_name"] == ""
+
+
+def test_parse_tv_details_breaking_bad():
+    details = tmdb.parse_tv_details(_load("breaking_bad_tv_details.json"))
+
+    assert details["name"] == "Breaking Bad"
+    assert details["year"] == 2008
+    assert details["imdb_id"] == "tt0903747"
+    assert details["tvdb_id"] == 81189
+    assert details["status"] == "Ended"
+    assert details["creators"] == ["Vince Gilligan"]
+    assert details["networks"] == ["AMC"]
+    assert "Drama" in details["genres"]
+    assert details["number_of_seasons"] == 5
+    assert details["number_of_episodes"] == 62
+    assert details["first_air_date"] == "2008-01-20"
+    assert details["last_air_date"] == "2013-09-29"
+
+
+def test_parse_tv_details_is_defensive_about_missing_keys():
+    details = tmdb.parse_tv_details({"id": 5, "name": "Bare"})
+    assert details["genres"] == []
+    assert details["networks"] == []
+    assert details["creators"] == []
+    assert details["imdb_id"] is None
+    assert details["tvdb_id"] is None
+    assert details["year"] is None
+    assert details["first_air_date"] is None
+
+
+def test_parse_tv_season_breaking_bad_season_1():
+    season = tmdb.parse_tv_season(_load("breaking_bad_season_1.json"))
+
+    assert season["season_number"] == 1
+    assert season["name"] == "Season 1"
+    numbers = [episode["episode_number"] for episode in season["episodes"]]
+    assert numbers == [1, 2, 3]  # sorted despite fixture order
+    assert season["episodes"][0]["name"] == "Pilot"
+    assert season["episodes"][0]["runtime"] == 58
+    assert all("episode_number" in ep and "name" in ep for ep in season["episodes"])
+
+
+def test_parse_tv_season_tolerates_missing_episodes():
+    season = tmdb.parse_tv_season({"season_number": 0, "name": "Specials"})
+    assert season["episodes"] == []
+    assert season["air_date"] is None
+
+
+# --- TmdbClient TV endpoints -------------------------------------------
+
+
+def test_client_search_tv_uses_first_air_date_year_param(monkeypatch):
+    seen: dict = {}
+
+    def fake_get(self, endpoint, params=None):
+        seen["endpoint"] = endpoint
+        seen["params"] = params
+        return {"results": [{"id": 1396}]}
+
+    monkeypatch.setattr(tmdb.TmdbClient, "_get", fake_get)
+    results = tmdb.TmdbClient(api_key="k").search_tv("Breaking Bad", 2008)
+
+    assert seen["endpoint"] == "search/tv"
+    assert seen["params"]["query"] == "Breaking Bad"
+    assert seen["params"]["first_air_date_year"] == 2008
+    assert "year" not in seen["params"]
+    assert results == [{"id": 1396}]
+
+
+def test_client_search_tv_omits_year_when_none(monkeypatch):
+    seen: dict = {}
+
+    def fake_get(self, endpoint, params=None):
+        seen["params"] = params
+        return {"results": []}
+
+    monkeypatch.setattr(tmdb.TmdbClient, "_get", fake_get)
+    tmdb.TmdbClient(api_key="k").search_tv("Fargo")
+    assert "first_air_date_year" not in seen["params"]
+
+
+def test_client_tv_details_appends_external_ids(monkeypatch):
+    seen: dict = {}
+
+    def fake_get(self, endpoint, params=None):
+        seen["endpoint"] = endpoint
+        seen["params"] = params
+        return {"id": 1396}
+
+    monkeypatch.setattr(tmdb.TmdbClient, "_get", fake_get)
+    tmdb.TmdbClient(api_key="k").tv_details(1396)
+
+    assert seen["endpoint"] == "tv/1396"
+    assert seen["params"]["append_to_response"] == "external_ids"
+
+
+def test_client_tv_season_hits_right_endpoint(monkeypatch):
+    seen: dict = {}
+
+    def fake_get(self, endpoint, params=None):
+        seen["endpoint"] = endpoint
+        seen["params"] = params
+        return {"season_number": 1}
+
+    monkeypatch.setattr(tmdb.TmdbClient, "_get", fake_get)
+    tmdb.TmdbClient(api_key="k").tv_season(1396, 1)
+
+    assert seen["endpoint"] == "tv/1396/season/1"
