@@ -8,27 +8,27 @@
 
 # ZelForge
 
-ZelForge is a rebuild of my earlier Zel command-line tools. The goal is one
-small, deliberate toolkit for tracking time, tasks, notes, media, scripts,
-repos, habits, and planning blocks.
+ZelForge is a rebuild of an earlier set of Zel command-line tools into one
+small, deliberate Python package for tracking time, tasks, notes, media,
+scripts, repos, habits, and planning blocks.
 
-The project is intentionally CLI-first. TUI and future web interfaces should
-call the same service layer as the CLI instead of becoming separate apps with
-separate logic.
+CLI-first by design: a future TUI or web interface calls the same service
+layer as the CLI instead of becoming a separate app with separate logic.
 
 ## Status
-
-ZelForge is an early rebuild. The current useful modules are:
 
 | Module | Command | Status |
 | --- | --- | --- |
 | Core | `zel` | Init, paths, config, module listing, shared domains |
-| Timer | `zeltimer` | Timers, live log, save, status, demo TUI |
-| Task | `zeltask` | Basic tasks, priorities, shared domains, demo TUI |
+| Timer | `zeltimer` | Timers, live log, save, status, switches, macros, backdating, Textual TUI |
+| Task | `zeltask` | Tasks, subtasks, priorities, shared domains, Textual TUI |
+| Journal | `zeljournal` | Quick markdown note capture (CLI + Textual TUI), tag/domain tagging |
 | Media | `zelmedia` | Movies + series: layered offline + TMDB-verified rename, JSON metadata store |
+| Sandbox | `zelsandbox` | Standalone Textual TUI playground for trying frontend ideas |
 
-Other module commands exist as placeholders while the old tools are rebuilt
-piece by piece.
+Running `zel`, `zeltimer`, `zeltask`, or `zeljournal` with no subcommand opens
+that module's TUI. `zelscript`, `zelrepo`, `zelhabit`, and `zelblock` are
+placeholders for modules still being rebuilt.
 
 ## Quick Start
 
@@ -40,12 +40,7 @@ zeltimer status
 zeltask list
 ```
 
-For my development setup, the package can also be installed into a dedicated
-virtual environment under `~/.venvs/`.
-
 ## Commands
-
-Global commands:
 
 ```bash
 zel init
@@ -54,39 +49,29 @@ zel modules
 zel paths list
 zel config show
 zel domains list
-```
 
-Timer commands:
-
-```bash
 zeltimer add "Career Work" --code 10
 zeltimer start 10 --title "Daily Stand-Up"
 zeltimer stop 10
 zeltimer status
 zeltimer save
-zeltimer tui
-```
+zeltimer          # opens the Textual TUI
 
-Task commands:
-
-```bash
 zeltask add "Review timer flow" --priority 3 --domain career
 zeltask list
 zeltask show <task-id>
 zeltask done <task-id>
-zeltask tui
-```
+zeltask           # opens the Textual TUI
 
-Media commands:
+zeljournal init
+zeljournal note "Worked on timer architecture" --tag journal --domain cwo
+zeljournal list
+zeljournal      # opens the Textual TUI
 
-```bash
 zelmedia init ~/Media --api-key <TMDB_V3_KEY>
 zelmedia status
 zelmedia movies rename --dry-run
-zelmedia movies rename --offline
-zelmedia movies show "Blade Runner 2049"
 zelmedia series rename [--dry-run] [--offline]
-zelmedia series show "Breaking Bad"
 ```
 
 ## Storage
@@ -99,71 +84,14 @@ config  ~/.config/zelforge
 cache   ~/.cache/zelforge
 ```
 
-These can be overridden with:
-
-```bash
-export ZEL_STATE_DIR=/path/to/state
-export ZEL_CONFIG_DIR=/path/to/config
-export ZEL_CACHE_DIR=/path/to/cache
-```
-
-Timer data is currently stored as:
-
-```text
-timer/log.txt       live start/stop event log
-timer/timers.json   timer definitions
-timer/sessions.json saved sessions
-```
-
-Shared domains are stored globally:
-
-```text
-domains.json
-```
+Override with `ZEL_STATE_DIR`, `ZEL_CONFIG_DIR`, `ZEL_CACHE_DIR`.
 
 ## Architecture
 
-The intended shape is:
+CLI-first with a thin interface layer over per-module `service.py` /
+`storage.py`, plus shared infrastructure in `core/`. See `Architecture.md`
+for the package shape.
 
-```text
-CLI command -> module service -> module storage -> data
-TUI screen   -> module service -> module storage -> data
-Web route    -> module service -> module storage -> data
-```
+## License / Status
 
-The CLI and TUI should stay thin. Business rules belong in each module's
-`service.py`, persistence belongs in that module's `storage.py`, and shared
-infrastructure belongs in `core/`.
-
-Current package shape:
-
-```text
-src/zelforge/
-  cli.py
-  core/
-  module/
-    timer/
-    task/
-    journal/
-    media/
-    script/
-    repo/
-    habit/
-    block/
-```
-
-## Roadmap
-
-- Improve timer date/range display.
-- Add timer resume.
-- Promote and clean timer logs safely over time.
-- Expand task filtering and editing.
-- Add recurring tasks and task history/archive behavior.
-- Rebuild journal, media, script, repo, habit, and block modules deliberately.
-- Add richer TUI screens once the service layer settles.
-- Consider a small web dashboard later.
-
-## Old Code
-
-Old attempts live under `dump/old/` as read-only reference material. The rebuild
-should reuse ideas deliberately, not copy old code wholesale.
+Personal project, early rebuild — expect breaking changes.
