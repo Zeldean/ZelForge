@@ -110,7 +110,7 @@ def test_apply_revalidates_and_only_moves_selected_verified_items(tmp_path, monk
     service.skip_intake_plan_items(plan_path, [])
     plan_data = service.load_intake_plan(plan_path)
     plan_data["items"][0]["selected"] = True
-    service.save_intake_plan(plan_data, plan_path)
+    service.save_intake_plan(plan_data, plan_path, overwrite=True)
     actions = service.apply_intake_plan(plan_path)
 
     destination = Path(plan_data["items"][0]["destination"])

@@ -180,8 +180,9 @@ def move(
 def plan_intake_cmd(
     ctx: typer.Context,
     path: str | None = typer.Option(None, "--path", "-p", help="Unsorted input root."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Verify plan generation is non-mutating."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Generate a plan preview; the requested --out file is its only write."),
     out: str | None = typer.Option(None, "--out", "-o", help="Write the durable plan JSON."),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace an existing plan output file."),
 ) -> None:
     """Inspect input and save a selected, verified-only move plan."""
     if ctx.invoked_subcommand is not None:
@@ -190,7 +191,7 @@ def plan_intake_cmd(
         raise typer.BadParameter("--out is required when creating a plan")
     try:
         plan = service.plan_intake(path)
-        target = service.save_intake_plan(plan, out)
+        target = service.save_intake_plan(plan, out, overwrite=overwrite)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
     verified = sum(item["validation_state"] == "verified" for item in plan["items"])

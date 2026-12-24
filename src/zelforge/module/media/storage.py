@@ -260,27 +260,27 @@ def save_media_records_data(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-def find_verified_media_record(tmdb_id: int | str) -> dict[str, Any] | None:
-    """Return a verified placement by TMDB id, regardless of library kind.
+def find_verified_media_record(media_type: str, tmdb_id: int | str) -> dict[str, Any] | None:
+    """Return a verified placement by TMDB media namespace and id.
 
-    Checks ``media_records.json`` first (the canonical intake-era store), then
-    bridges into the legacy ``movies.json`` / ``series.json`` stores so a title
-    already verified and placed by ``movies rename`` / ``shows rename`` /
-    ``anime rename`` wins placement the same way, without requiring a backfill.
-    Legacy series records written before ``library_kind`` existed default to
-    ``"shows"`` (the only destination that pipeline ever wrote to).
+    Movie and TV TMDB ids are independent namespaces, so placement identity is
+    the composite ``(media_type, tmdb_id)``. Legacy stores are bridged only for
+    the matching type.
     """
+    if media_type not in {"movie", "episodic"}:
+        raise ValueError(f"Unknown media type: {media_type}")
     for record in load_media_records_data()["media_records"]:
-        if record.get("verified") and str(record.get("tmdb_id")) == str(tmdb_id):
+        if record.get("verified") and record.get("media_type") == media_type and str(record.get("tmdb_id")) == str(tmdb_id):
             return record
 
-    for movie in load_movies_data()["movies"]:
-        if (movie.get("match") or {}).get("verified") and movie.get("tmdb_id") is not None and str(movie["tmdb_id"]) == str(tmdb_id):
-            return _legacy_media_record(movie, "movie", "movies")
-
-    for series in load_series_data()["series"]:
-        if (series.get("match") or {}).get("verified") and series.get("tmdb_id") is not None and str(series["tmdb_id"]) == str(tmdb_id):
-            return _legacy_media_record(series, "episodic", series.get("library_kind") or "shows")
+    if media_type == "movie":
+        for movie in load_movies_data()["movies"]:
+            if (movie.get("match") or {}).get("verified") and movie.get("tmdb_id") is not None and str(movie["tmdb_id"]) == str(tmdb_id):
+                return _legacy_media_record(movie, "movie", "movies")
+    else:
+        for series in load_series_data()["series"]:
+            if (series.get("match") or {}).get("verified") and series.get("tmdb_id") is not None and str(series["tmdb_id"]) == str(tmdb_id):
+                return _legacy_media_record(series, "episodic", series.get("library_kind") or "shows")
 
     return None
 
@@ -307,7 +307,10 @@ def upsert_media_record(record: dict[str, Any]) -> dict[str, Any]:
     data = load_media_records_data()
     records = data["media_records"]
     for index, existing in enumerate(records):
-        if str(existing.get("tmdb_id")) == str(record["tmdb_id"]):
+        if (
+            existing.get("media_type") == record["media_type"]
+            and str(existing.get("tmdb_id")) == str(record["tmdb_id"])
+        ):
             records[index] = {**existing, **record, "updated_at": _now()}
             save_media_records_data(data)
             return records[index]
