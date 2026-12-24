@@ -79,8 +79,11 @@ def init_media(media_dir: str | None = None, *, api_key: str | None = None) -> d
         "media.documents": root / MEDIA_DIRS["documents"],
         "media.images": root / MEDIA_DIRS["images"],
         "media.video": root / MEDIA_DIRS["video"],
+        "media.input": root / MEDIA_DIRS["video"] / "Input",
         "media.movies": root / MEDIA_DIRS["video"] / "Movies",
         "media.shows": root / MEDIA_DIRS["video"] / "Shows",
+        "media.anime": root / MEDIA_DIRS["video"] / "Anime",
+        "media.needs_review": root / MEDIA_DIRS["video"] / "Needs_Review",
     }
 
     for path in paths.values():
@@ -118,8 +121,11 @@ def get_media_path(key: str, override: str | None = None) -> Path:
         "media.documents": root / MEDIA_DIRS["documents"],
         "media.images": root / MEDIA_DIRS["images"],
         "media.video": root / MEDIA_DIRS["video"],
+        "media.input": root / MEDIA_DIRS["video"] / "Input",
         "media.movies": root / MEDIA_DIRS["video"] / "Movies",
         "media.shows": root / MEDIA_DIRS["video"] / "Shows",
+        "media.anime": root / MEDIA_DIRS["video"] / "Anime",
+        "media.needs_review": root / MEDIA_DIRS["video"] / "Needs_Review",
     }
     if normalized not in defaults:
         raise ValueError(f"Unknown media path: {key}")
@@ -133,8 +139,11 @@ _PATH_KEYS = (
     "media.documents",
     "media.images",
     "media.video",
+    "media.input",
     "media.movies",
     "media.shows",
+    "media.anime",
+    "media.needs_review",
 )
 
 
@@ -243,6 +252,232 @@ def move_videos(source: str, destination: str, dry_run: bool = False) -> list[Fi
             action.status = "done"
 
     return actions
+
+
+# --------------------------------------------------------------------------
+# plan-first unsorted intake
+# --------------------------------------------------------------------------
+
+
+def plan_intake(path: str | Path | None = None) -> dict:
+    """Inspect one input root and return a durable, non-mutating intake plan."""
+    root = get_media_path("input", str(path) if path else None)
+    _require_dir(root)
+    client = tmdb.TmdbClient.from_config()
+    items = [_plan_intake_file(video, root, client) for video in sorted(root.rglob("*")) if is_video_file(video)]
+    return {
+        "schema_version": 1,
+        "kind": "zelmedia-intake-plan",
+        "created_at": _now(),
+        "input_root": str(root),
+        "items": items,
+    }
+
+
+def save_intake_plan(plan: dict, output: str | Path) -> Path:
+    """Save a caller-owned intake plan; planning itself never writes it."""
+    target = Path(output).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
+def load_intake_plan(path: str | Path) -> dict:
+    target = Path(path).expanduser()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Cannot read intake plan: {target}") from error
+    if data.get("kind") != "zelmedia-intake-plan" or not isinstance(data.get("items"), list):
+        raise ValueError("Not a zelmedia intake plan")
+    return data
+
+
+def skip_intake_plan_items(path: str | Path, selectors: list[str]) -> list[dict]:
+    """Persist per-item deselection by zero-based index or source substring."""
+    plan = load_intake_plan(path)
+    changed: list[dict] = []
+    for selector in selectors:
+        matches = _select_plan_items(plan["items"], selector)
+        if not matches:
+            raise ValueError(f"No plan item matches {selector!r}")
+        for item in matches:
+            item["selected"] = False
+            item["selection_reason"] = "skipped by user"
+            changed.append(item)
+    save_intake_plan(plan, path)
+    return changed
+
+
+def flag_intake_plan_items(path: str | Path, selectors: list[str]) -> list[dict]:
+    """Deliberately move selected plan items into ``media.needs_review``.
+
+    Intake itself never does this automatically -- it is a separate, explicit
+    action the user triggers after inspecting a saved plan. The moved item's
+    ``source`` is updated to its new quarantine path and it is marked
+    unselected so a later ``apply`` on the same plan skips it.
+    """
+    plan = load_intake_plan(path)
+    review_root = get_media_path("needs_review")
+    changed: list[dict] = []
+    for selector in selectors:
+        matches = _select_plan_items(plan["items"], selector)
+        if not matches:
+            raise ValueError(f"No plan item matches {selector!r}")
+        for item in matches:
+            source = Path(item["source"]).expanduser()
+            if not source.is_file():
+                raise ValueError(f"source missing for {item['source']}")
+            review_root.mkdir(parents=True, exist_ok=True)
+            target = _dedupe_target(review_root / source.name)
+            shutil.move(str(source), str(target))
+            item["source"] = str(target)
+            item["destination"] = None
+            item["validation_state"] = "flagged_for_review"
+            item["classification_reason"] = "moved to media.needs_review by user"
+            item["selected"] = False
+            changed.append(item)
+    save_intake_plan(plan, path)
+    return changed
+
+
+def apply_intake_plan(path: str | Path, *, dry_run: bool = False) -> list[dict]:
+    """Revalidate then apply selected verified moves from a saved intake plan."""
+    plan = load_intake_plan(path)
+    input_root = Path(plan["input_root"]).expanduser()
+    actions: list[dict] = []
+    for item in plan["items"]:
+        source = Path(item["source"]).expanduser()
+        target = Path(item["destination"]).expanduser() if item.get("destination") else None
+        action = {"source": str(source), "destination": str(target) if target else None}
+        if not item.get("selected"):
+            actions.append({**action, "status": "skipped", "reason": "not selected"})
+            continue
+        error = _validate_intake_item(item, source, target, input_root)
+        if error:
+            actions.append({**action, "status": "skipped", "reason": error})
+            continue
+        assert target is not None
+        if dry_run:
+            actions.append({**action, "status": "planned"})
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(source), str(target))
+        storage.upsert_media_record({
+            "media_type": item["media_type"],
+            "library_kind": item["library_kind"],
+            "tmdb_id": item["tmdb_id"],
+            "canonical_title": item["canonical_title"],
+            "installed_path": str(target),
+            "match_confidence": item["confidence"],
+            "verified": True,
+        })
+        actions.append({**action, "status": "done"})
+    return actions
+
+
+def _plan_intake_file(path: Path, root: Path, client: "tmdb.TmdbClient | None") -> dict:
+    episode = series_naming.episode_from_filename(path.name)
+    if episode:
+        return _plan_episodic_intake(path, root, episode, client)
+    return _plan_movie_intake(path, root, client)
+
+
+def _plan_movie_intake(path: Path, root: Path, client: "tmdb.TmdbClient | None") -> dict:
+    analysis = naming.analyze(path)
+    match = None
+    if client is not None:
+        try:
+            match = matching.evaluate(candidates.build_candidates(analysis), client.search_movie, max_year=models.max_movie_year())
+        except tmdb.TmdbError:
+            match = None
+    if match is None or not match.tmdb_id:
+        return _unmatched_intake_item(path, root, "movie", "no confident TMDB movie match")
+    title, year = match.title, match.year
+    destination = get_media_path("movies") / build_movie_filename(title, year or "", path.suffix)
+    return _verified_intake_item(path, root, "movie", "movies", match.tmdb_id, title, match.score, destination, "TMDB movie match")
+
+
+def _plan_episodic_intake(path: Path, root: Path, episode: dict, client: "tmdb.TmdbClient | None") -> dict:
+    raw_title = re.sub(r"(?i)[._ -]*S\s*\d{1,2}\s*[-_ ]?\s*E\s*\d{1,3}.*$", "", path.stem)
+    title = " ".join(part for part in re.split(r"[._]+", raw_title) if part).strip()
+    if not title or client is None:
+        return _unmatched_intake_item(path, root, "episodic", "no confident TMDB TV match")
+    candidate = Candidate(title=title, year=None, rank=0, origin="intake")
+    try:
+        match = series_matching.evaluate_series([candidate], client.search_tv, max_year=models.max_movie_year())
+    except tmdb.TmdbError:
+        match = None
+    if match is None or not match.tmdb_id:
+        return _unmatched_intake_item(path, root, "episodic", "no confident TMDB TV match")
+    existing = storage.find_verified_media_record(match.tmdb_id)
+    if existing and existing.get("library_kind") in {"shows", "anime"}:
+        library_kind = existing["library_kind"]
+        reason = "existing verified local placement"
+    else:
+        library_kind = _episodic_library_kind(client, match.tmdb_id)
+        reason = "TMDB TV match"
+    base = clean_name_part(match.title)
+    filename = series_naming.build_episode_name(path, base, episode)
+    destination = get_media_path(library_kind) / base / f"Season_{episode['season']:02d}" / filename
+    return _verified_intake_item(path, root, "episodic", library_kind, match.tmdb_id, match.title, match.score, destination, reason)
+
+
+def _episodic_library_kind(client: "tmdb.TmdbClient", tmdb_id: int) -> str:
+    try:
+        details = client.tv_details(tmdb_id)
+    except tmdb.TmdbError:
+        return "shows"
+    genres = {str(genre.get("name", "")).casefold() for genre in details.get("genres", []) if isinstance(genre, dict)}
+    if details.get("original_language") == "ja" and "animation" in genres:
+        return "anime"
+    return "shows"
+
+
+def _verified_intake_item(source: Path, root: Path, media_type: str, library_kind: str, tmdb_id: int, title: str, confidence: float, destination: Path, reason: str) -> dict:
+    return {
+        "source": str(source), "source_relative": str(source.relative_to(root)), "destination": str(destination),
+        "media_type": media_type, "library_kind": library_kind, "tmdb_id": tmdb_id,
+        "canonical_title": title, "confidence": round(confidence, 3), "validation_state": "verified",
+        "classification_reason": reason, "selected": True,
+    }
+
+
+def _unmatched_intake_item(source: Path, root: Path, media_type: str, reason: str) -> dict:
+    return {
+        "source": str(source), "source_relative": str(source.relative_to(root)), "destination": None,
+        "media_type": media_type, "library_kind": None, "tmdb_id": None, "canonical_title": None,
+        "confidence": None, "validation_state": "needs_review", "classification_reason": reason,
+        "selected": False,
+    }
+
+
+def _select_plan_items(items: list[dict], selector: str) -> list[dict]:
+    if selector.isdigit() and int(selector) < len(items):
+        return [items[int(selector)]]
+    needle = selector.casefold()
+    return [item for item in items if needle in item.get("source", "").casefold()]
+
+
+def _validate_intake_item(item: dict, source: Path, target: Path | None, input_root: Path) -> str | None:
+    if item.get("validation_state") != "verified" or not item.get("tmdb_id") or target is None:
+        return "not a verified intake item"
+    if not source.is_file():
+        return "source missing"
+    try:
+        source.relative_to(input_root)
+    except ValueError:
+        return "source outside plan input root"
+    library_kind = item.get("library_kind")
+    if library_kind not in {"movies", "shows", "anime"}:
+        return "invalid library kind"
+    try:
+        target.relative_to(get_media_path(library_kind))
+    except ValueError:
+        return "destination outside configured library"
+    if target.exists():
+        return "destination exists"
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -673,6 +908,7 @@ class _SeriesPlan:
 def rename_series_library(
     folder: str | Path | None = None,
     *,
+    library_kind: str = "shows",
     dry_run: bool = False,
     refresh: bool = False,
     offline: bool = False,
@@ -687,7 +923,9 @@ def rename_series_library(
     plans without touching disk or the store. ``offline`` skips the network and
     bases every name on the folder.
     """
-    root = get_media_path("shows", str(folder) if folder else None)
+    if library_kind not in {"shows", "anime"}:
+        raise ValueError(f"Unknown episodic library: {library_kind}")
+    root = get_media_path(library_kind, str(folder) if folder else None)
     _require_dir(root)
 
     client = None if offline else tmdb.TmdbClient.from_config()
@@ -780,6 +1018,7 @@ def rename_series_library(
             plan.existing,
             reused=plan.reused,
             client=client,
+            library_kind=library_kind,
         )
 
     return SeriesRenameOutcome(all_actions, used_tmdb=searched, api_key=api_key)
@@ -968,6 +1207,7 @@ def _persist_series(
     *,
     reused: bool,
     client: "tmdb.TmdbClient | None",
+    library_kind: str = "shows",
 ) -> None:
     now = _now()
     original_name = analysis.folder.name
@@ -1032,6 +1272,7 @@ def _persist_series(
             "source_name": (existing or {}).get("source_name") or original_name,
             "title": title,
             "year": year,
+            "library_kind": library_kind,
             "match": match_block,
             "local": {
                 "seasons_on_disk": seasons_on_disk,
