@@ -17,10 +17,18 @@ from . import tmdb
 
 cli = typer.Typer(help="Media commands.")
 movies_app = typer.Typer(help="Movie library commands.")
-series_app = typer.Typer(help="Series library commands.")
+series_app = typer.Typer(help="Legacy series library commands (use shows or anime).")
+shows_app = typer.Typer(help="Show library commands.")
+anime_app = typer.Typer(help="Anime library commands.")
+intake_app = typer.Typer(help="Plan-first unsorted media intake.")
+intake_plan_app = typer.Typer(help="Create or edit intake plans.")
 paths_app = typer.Typer(help="Media path commands.")
 cli.add_typer(movies_app, name="movies")
 cli.add_typer(series_app, name="series")
+cli.add_typer(shows_app, name="shows")
+cli.add_typer(anime_app, name="anime")
+cli.add_typer(intake_app, name="intake")
+intake_app.add_typer(intake_plan_app, name="plan")
 cli.add_typer(paths_app, name="paths")
 
 
@@ -30,8 +38,11 @@ _PATH_KEYS = (
     "media.documents",
     "media.images",
     "media.video",
+    "media.input",
     "media.movies",
     "media.shows",
+    "media.anime",
+    "media.needs_review",
 )
 
 _KEY_LABELS = {
@@ -163,6 +174,52 @@ def move(
         raise typer.BadParameter(str(error)) from error
 
     _echo_actions(actions, dry_run=dry_run)
+
+
+@intake_plan_app.callback(invoke_without_command=True)
+def plan_intake_cmd(
+    ctx: typer.Context,
+    path: str | None = typer.Option(None, "--path", "-p", help="Unsorted input root."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Verify plan generation is non-mutating."),
+    out: str | None = typer.Option(None, "--out", "-o", help="Write the durable plan JSON."),
+) -> None:
+    """Inspect input and save a selected, verified-only move plan."""
+    if ctx.invoked_subcommand is not None:
+        return
+    if out is None:
+        raise typer.BadParameter("--out is required when creating a plan")
+    try:
+        plan = service.plan_intake(path)
+        target = service.save_intake_plan(plan, out)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    verified = sum(item["validation_state"] == "verified" for item in plan["items"])
+    review = len(plan["items"]) - verified
+    suffix = " (dry-run)" if dry_run else ""
+    typer.echo(f"saved {len(plan['items'])} intake item(s) to {target}{suffix}")
+    typer.echo(f"verified: {verified}  needs review: {review}")
+
+
+@intake_plan_app.command("skip")
+def skip_intake_plan(plan: str, selectors: list[str] = typer.Argument(..., help="Item index or source substring.")) -> None:
+    """Deselect one or more planned items without changing media files."""
+    try:
+        changed = service.skip_intake_plan_items(plan, selectors)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    typer.echo(f"deselected {len(changed)} item(s)")
+
+
+@intake_app.command("apply")
+def apply_intake_plan(plan: str, dry_run: bool = typer.Option(False, "--dry-run", help="Revalidate without moving files.")) -> None:
+    """Revalidate and apply the selected, verified items in a saved plan."""
+    try:
+        actions = service.apply_intake_plan(plan, dry_run=dry_run)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    for action in actions:
+        reason = f" ({action['reason']})" if action.get("reason") else ""
+        typer.echo(f"{action['status']}: {action['source']}{reason}")
 
 
 @paths_app.callback(invoke_without_command=True)
@@ -337,6 +394,7 @@ def rec_links(
 
 
 @series_app.command("rename")
+@shows_app.command("rename")
 def rename_series(
     folder: str | None = typer.Option(None, "--path", "-p", help="Shows folder."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview only; touch nothing."),
@@ -374,6 +432,28 @@ def rename_series(
     _echo_change_summary(
         outcome.actions, dry_run=dry_run, empty_message="no series folders found"
     )
+
+
+@anime_app.command("rename")
+def rename_anime(
+    folder: str | None = typer.Option(None, "--path", "-p", help="Anime folder."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview only; touch nothing."),
+    refresh: bool = typer.Option(False, "--refresh", help="Re-query TMDB for known series."),
+    offline: bool = typer.Option(False, "--offline", help="Layer 1 only; no network."),
+    fix_structure: bool = typer.Option(False, "--fix-structure", help="Move root-level episodes into Season_XX folders."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Apply without confirming."),
+) -> None:
+    """Rename the dedicated Anime library using episodic layout rules."""
+    auto = yes or dry_run or not sys.stdin.isatty()
+    confirm = None if auto else _rename_confirm
+    try:
+        outcome = service.rename_series_library(
+            folder, library_kind="anime", dry_run=dry_run, refresh=refresh,
+            offline=offline, fix_structure=fix_structure, confirm=confirm,
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    _echo_change_summary(outcome.actions, dry_run=dry_run, empty_message="no anime folders found")
 
 
 @series_app.command("list")

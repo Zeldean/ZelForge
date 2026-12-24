@@ -1,12 +1,21 @@
 # Media Module
 
-Command: `zelmedia` — manages a local media library and a layered,
-TMDB-verified renamer for movies and TV series.
+Command: `zelmedia` — manages a local media library with plan-first intake
+for unsorted media, and a layered, TMDB-verified renamer for movies, shows,
+and anime.
 
 Layer 1 renames offline using local heuristics (zero network). Layer 2 queries
 TMDB with generated title/year candidates and applies the best **verified**
 match — never just the first hit. Every rename writes a metadata record to
 `movies.json` / `series.json`.
+
+## Domains
+
+Movies, Shows, and Anime are explicit, separately configured libraries —
+Anime is never a flag on generic series logic. Movies default to a flat
+library root (`Movies/Title_(Year).ext`, no per-movie folder). Shows and
+Anime each get their own destination root and the same episodic
+`Series/Season_XX/Series_SxxExx.ext` layout.
 
 ## Commands
 
@@ -15,12 +24,37 @@ zelmedia init [DIR] --api-key <TMDB_V3_KEY>
 zelmedia status
 zelmedia movies rename [--dry-run] [--offline] [--refresh] [--yes]
 zelmedia movies list|show REF|enrich|notes|links
-zelmedia series rename [--dry-run] [--offline] [--fix-structure] [--yes]
-zelmedia series list|show REF|enrich
+zelmedia shows rename [--dry-run] [--offline] [--fix-structure] [--yes]
+zelmedia anime rename [--dry-run] [--offline] [--fix-structure] [--yes]
+zelmedia series list|show REF|enrich   # shared store for shows + anime
+
+zelmedia intake plan [--path PATH] --dry-run --out PLAN.json
+zelmedia intake plan skip PLAN.json SELECTOR...
+zelmedia intake apply PLAN.json [--dry-run]
 ```
 
 `--offline` needs no API key (local cleanup only). All renames show a plan and
 confirm before touching disk; `--dry-run` never touches disk.
+
+## Plan-first unsorted intake
+
+`zelmedia intake plan` inspects one unsorted input root (`media.input` by
+default; `--path` overrides only that invocation) and writes a durable JSON
+plan — it never touches disk beyond the output file. Each incoming video is
+classified movie vs episodic, then resolved through TMDB to a canonical
+title/id. For episodic items, the incoming verified TMDB id is looked up in
+the persisted media-records store first: an existing Anime title routes to
+Anime, an existing Show title routes to Shows, before any Anime-vs-Shows
+heuristic runs. Unknown or low-confidence items are left in place and marked
+`needs_review` with `selected: false` — they are reported, never auto-moved.
+
+Every plan item records its source, destination, classification, confidence,
+validation state, and a `selected` flag. `intake plan skip PLAN.json
+SELECTOR...` deselects items by index or source substring without touching
+media files. `intake apply PLAN.json` revalidates every selected item's
+source and destination immediately before moving it (source still exists,
+destination still free, destination still inside its configured library) and
+persists a verified record to `media_records.json` on success.
 
 ## API key
 
@@ -29,5 +63,6 @@ confirm before touching disk; `--dry-run` never touches disk.
 
 ## Storage
 
-`~/.local/state/zelforge/media/{movies,series}.json` (respects
-`ZEL_STATE_DIR`). Default library layout: `~/Media/{aud,doc,img,vid/{Movies,Shows}}`.
+`~/.local/state/zelforge/media/{movies,series,media_records}.json` (respects
+`ZEL_STATE_DIR`). Default library layout:
+`~/Media/vid/{Input,Movies,Shows,Anime,Needs_Review}`.

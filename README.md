@@ -71,7 +71,11 @@ zeljournal      # opens the Textual TUI
 zelmedia init ~/Media --api-key <TMDB_V3_KEY>
 zelmedia status
 zelmedia movies rename --dry-run
-zelmedia series rename [--dry-run] [--offline]
+zelmedia shows rename [--dry-run] [--offline]
+zelmedia anime rename [--dry-run] [--offline]
+zelmedia intake plan --dry-run --out plan.json
+zelmedia intake plan skip plan.json 0
+zelmedia intake apply plan.json
 ```
 
 ## Storage

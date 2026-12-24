@@ -24,12 +24,19 @@ def get_series_path() -> Path:
     return get_media_state_dir() / "series.json"
 
 
+def get_media_records_path() -> Path:
+    """Return the cross-library verified-placement state file."""
+    return get_media_state_dir() / "media_records.json"
+
+
 def init() -> dict[str, Any]:
     ensure_dir(get_media_state_dir())
     if not get_movies_path().exists():
         write_json(get_movies_path(), _make_movies_data())
     if not get_series_path().exists():
         write_json(get_series_path(), _make_series_data())
+    if not get_media_records_path().exists():
+        write_json(get_media_records_path(), _make_media_records_data())
 
     return {"status": "success"}
 
@@ -229,6 +236,61 @@ def remove_series(ref: str) -> dict[str, Any] | None:
 def _make_series_data() -> dict[str, Any]:
     data = get_meta(SCHEMA_VERSION, "ZelForge series metadata.")
     data["series"] = []
+    return data
+
+
+# --------------------------------------------------------------------------
+# media_records.json CRUD (verified cross-library placement state)
+# --------------------------------------------------------------------------
+
+
+def load_media_records_data() -> dict[str, Any]:
+    data = read_json(get_media_records_path())
+    if data is None:
+        init()
+        data = read_json(get_media_records_path())
+    data.setdefault("media_records", [])
+    return data
+
+
+def save_media_records_data(data: dict[str, Any]) -> dict[str, Any]:
+    data.setdefault("media_records", [])
+    data["updated_at"] = _now()
+    write_json(get_media_records_path(), data)
+    return data
+
+
+def find_verified_media_record(tmdb_id: int | str) -> dict[str, Any] | None:
+    """Return a verified placement by TMDB id, regardless of library kind."""
+    for record in load_media_records_data()["media_records"]:
+        if record.get("verified") and str(record.get("tmdb_id")) == str(tmdb_id):
+            return record
+    return None
+
+
+def upsert_media_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Store one verified media placement, keyed by its TMDB identity."""
+    required = {"media_type", "library_kind", "tmdb_id", "canonical_title", "installed_path", "match_confidence"}
+    missing = sorted(key for key in required if record.get(key) in (None, ""))
+    if missing:
+        raise ValueError(f"media record missing: {', '.join(missing)}")
+    data = load_media_records_data()
+    records = data["media_records"]
+    for index, existing in enumerate(records):
+        if str(existing.get("tmdb_id")) == str(record["tmdb_id"]):
+            records[index] = {**existing, **record, "updated_at": _now()}
+            save_media_records_data(data)
+            return records[index]
+    now = _now()
+    stored = {**record, "created_at": record.get("created_at", now), "updated_at": now}
+    records.append(stored)
+    save_media_records_data(data)
+    return stored
+
+
+def _make_media_records_data() -> dict[str, Any]:
+    data = get_meta(SCHEMA_VERSION, "ZelForge verified media placements.")
+    data["media_records"] = []
     return data
 
 
