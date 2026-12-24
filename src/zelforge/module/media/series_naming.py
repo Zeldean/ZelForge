@@ -28,6 +28,15 @@ class EpisodeFile:
 
 
 @dataclass
+class SpecialFile:
+    """A locally labelled OVA/OAD/special awaiting TMDB season-0 confirmation."""
+
+    path: Path
+    season: int
+    number_hint: int | None
+
+
+@dataclass
 class SeriesFolderAnalysis:
     """Result of an offline look at one series folder, before any TMDB lookup."""
 
@@ -40,6 +49,7 @@ class SeriesFolderAnalysis:
     root_episode_files: list[EpisodeFile]  # episodes loose in the series folder
     season_episode_files: dict[int, list[EpisodeFile]]
     is_structure_ready: bool  # season folders + every episode file already canonical
+    special_files: list[SpecialFile] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -120,6 +130,26 @@ def build_episode_name(file_path: Path, series_name: str, episode: dict) -> str:
         part = f"{part}-E{episode['end_episode']:02d}"
 
     return f"{base}_{part}{file_path.suffix}"
+
+
+def special_from_filename(path: Path, season: int) -> SpecialFile | None:
+    """Recognize a labelled OVA/OAD/special without inventing an episode number."""
+    marker = re.search(r"(?i)\b(?:ova|oad|special)\b", path.stem)
+    if marker is None:
+        return None
+    trailing = path.stem[marker.end():]
+    number = re.search(r"(?:[._ -]+)(\d{1,3})(?=$|[._ -])", trailing)
+    return SpecialFile(path, season, int(number.group(1)) if number else None)
+
+
+def matching_special_number(special: SpecialFile, season_zero: dict) -> int | None:
+    """Return a TMDB season-0 number only when the OVA's number is confirmed."""
+    if special.number_hint is None:
+        return None
+    for episode in season_zero.get("episodes") or []:
+        if episode.get("episode_number") == special.number_hint:
+            return special.number_hint
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -205,11 +235,16 @@ def analyze(folder: Path) -> SeriesFolderAnalysis:
         root_episode_files.append(_episode_file(child, parsed))
 
     season_episode_files: dict[int, list[EpisodeFile]] = {}
+    special_files: list[SpecialFile] = []
     for season, season_folder in sorted(season_folders.items()):
         episodes: list[EpisodeFile] = []
         for child in sorted(
             path for path in season_folder.iterdir() if is_video_file(path)
         ):
+            special = special_from_filename(child, season)
+            if special is not None:
+                special_files.append(special)
+                continue
             parsed = episode_from_filename(child.name, folder_season=season)
             if parsed is None:
                 unparsed.append(child.name)
@@ -236,6 +271,7 @@ def analyze(folder: Path) -> SeriesFolderAnalysis:
     is_structure_ready = (
         bool(season_folders)
         and not root_episode_files
+        and not special_files
         and not unparsed
         and seasons_named
         and episodes_named
@@ -250,6 +286,7 @@ def analyze(folder: Path) -> SeriesFolderAnalysis:
         season_folders=season_folders,
         root_episode_files=root_episode_files,
         season_episode_files=season_episode_files,
+        special_files=special_files,
         is_structure_ready=is_structure_ready,
         notes=notes,
     )

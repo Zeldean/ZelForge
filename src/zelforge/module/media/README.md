@@ -15,7 +15,11 @@ Movies, Shows, and Anime are explicit, separately configured libraries —
 Anime is never a flag on generic series logic. Movies default to a flat
 library root (`Movies/Title_(Year).ext`, no per-movie folder). Shows and
 Anime each get their own destination root and the same episodic
-`Series/Season_XX/Series_SxxExx.ext` layout.
+`Series/Season_XX/Series_SxxExx.ext` layout. A locally labelled OVA/OAD/special
+inside a numbered season is only promoted when its number exists in the matched
+TMDB season-0 episode list; it then routes to the sibling
+`Series/Specials/Series_S00Exx.ext` Jellyfin layout. Unconfirmed special labels
+remain in their original season folder.
 
 ## Commands
 
