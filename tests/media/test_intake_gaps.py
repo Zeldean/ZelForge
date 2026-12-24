@@ -69,7 +69,7 @@ def test_legacy_series_record_bridges_into_intake_precedence(tmp_path, monkeypat
     service.rename_series_library(shows_root, library_kind="shows", confirm=None)
     assert storage.load_media_records_data()["media_records"] == []  # no backfill needed
 
-    found = storage.find_verified_media_record(1396)
+    found = storage.find_verified_media_record("episodic", 1396)
 
     assert found is not None
     assert found["library_kind"] == "shows"
@@ -87,7 +87,7 @@ def test_legacy_movie_record_bridges_into_find_verified_media_record(tmp_path, m
         "match": {"method": "tmdb", "verified": True, "score": 0.97},
     })
 
-    found = storage.find_verified_media_record(329865)
+    found = storage.find_verified_media_record("movie", 329865)
 
     assert found is not None
     assert found["library_kind"] == "movies"

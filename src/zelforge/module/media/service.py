@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import unicodedata
+from copy import deepcopy
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -274,9 +275,13 @@ def plan_intake(path: str | Path | None = None) -> dict:
     }
 
 
-def save_intake_plan(plan: dict, output: str | Path) -> Path:
-    """Save a caller-owned intake plan; planning itself never writes it."""
+def save_intake_plan(
+    plan: dict, output: str | Path, *, overwrite: bool = False
+) -> Path:
+    """Save a caller-owned intake plan without silently replacing an old plan."""
     target = Path(output).expanduser()
+    if target.exists() and not overwrite:
+        raise ValueError(f"Plan output already exists: {target}; use --overwrite")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     return target
@@ -305,46 +310,52 @@ def skip_intake_plan_items(path: str | Path, selectors: list[str]) -> list[dict]
             item["selected"] = False
             item["selection_reason"] = "skipped by user"
             changed.append(item)
-    save_intake_plan(plan, path)
+    save_intake_plan(plan, path, overwrite=True)
     return changed
 
 
 def flag_intake_plan_items(path: str | Path, selectors: list[str]) -> list[dict]:
-    """Deliberately move selected plan items into ``media.needs_review``.
+    """Deliberately move reviewed intake items into ``media.needs_review``.
 
-    Intake itself never does this automatically -- it is a separate, explicit
-    action the user triggers after inspecting a saved plan. The moved item's
-    ``source`` is updated to its new quarantine path and it is marked
-    unselected so a later ``apply`` on the same plan skips it.
+    Every selector and source is resolved beneath the plan's input root before
+    the first move. This prevents a malformed plan from escaping the intake
+    root and avoids a partial plan update when a later selector is invalid.
     """
     plan = load_intake_plan(path)
-    review_root = get_media_path("needs_review")
+    input_root = _resolved_dir(Path(plan["input_root"]).expanduser(), "plan input root")
+    selected = _resolve_plan_selection(plan["items"], selectors)
+    prepared: list[tuple[dict, Path, Path]] = []
+    reserved: set[Path] = set()
+    review_root = _resolved_or_future_path(get_media_path("needs_review"))
+    for item in selected:
+        source = _validated_intake_source(item, input_root)
+        target = _dedupe_target(review_root / source.name)
+        resolved_target = _resolved_or_future_path(target)
+        if resolved_target in reserved:
+            raise ValueError("Selected items resolve to the same needs_review destination")
+        reserved.add(resolved_target)
+        prepared.append((item, source, target))
+
+    review_root.mkdir(parents=True, exist_ok=True)
     changed: list[dict] = []
-    for selector in selectors:
-        matches = _select_plan_items(plan["items"], selector)
-        if not matches:
-            raise ValueError(f"No plan item matches {selector!r}")
-        for item in matches:
-            source = Path(item["source"]).expanduser()
-            if not source.is_file():
-                raise ValueError(f"source missing for {item['source']}")
-            review_root.mkdir(parents=True, exist_ok=True)
-            target = _dedupe_target(review_root / source.name)
-            shutil.move(str(source), str(target))
-            item["source"] = str(target)
-            item["destination"] = None
-            item["validation_state"] = "flagged_for_review"
-            item["classification_reason"] = "moved to media.needs_review by user"
-            item["selected"] = False
-            changed.append(item)
-    save_intake_plan(plan, path)
+    for item, source, target in prepared:
+        shutil.move(str(source), str(target))
+        item["source"] = str(target)
+        item["destination"] = None
+        item["validation_state"] = "flagged_for_review"
+        item["classification_reason"] = "moved to media.needs_review by user"
+        item["selected"] = False
+        changed.append(item)
+    save_intake_plan(plan, path, overwrite=True)
     return changed
 
 
 def apply_intake_plan(path: str | Path, *, dry_run: bool = False) -> list[dict]:
-    """Revalidate then apply selected verified moves from a saved intake plan."""
+    """Preflight then apply selected verified moves from a saved intake plan."""
     plan = load_intake_plan(path)
-    input_root = Path(plan["input_root"]).expanduser()
+    input_root = _resolved_dir(Path(plan["input_root"]).expanduser(), "plan input root")
+    prepared: list[tuple[dict, Path, Path]] = []
+    destinations: set[Path] = set()
     actions: list[dict] = []
     for item in plan["items"]:
         source = Path(item["source"]).expanduser()
@@ -355,24 +366,51 @@ def apply_intake_plan(path: str | Path, *, dry_run: bool = False) -> list[dict]:
             continue
         error = _validate_intake_item(item, source, target, input_root)
         if error:
-            actions.append({**action, "status": "skipped", "reason": error})
-            continue
+            raise ValueError(f"Plan validation failed for {source}: {error}")
         assert target is not None
-        if dry_run:
-            actions.append({**action, "status": "planned"})
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(target))
-        storage.upsert_media_record({
-            "media_type": item["media_type"],
-            "library_kind": item["library_kind"],
-            "tmdb_id": item["tmdb_id"],
-            "canonical_title": item["canonical_title"],
-            "installed_path": str(target),
-            "match_confidence": item["confidence"],
-            "verified": True,
-        })
-        actions.append({**action, "status": "done"})
+        resolved_target = _resolved_or_future_path(target)
+        if resolved_target in destinations:
+            raise ValueError(f"Plan validation failed: multiple items have the same destination {target}")
+        destinations.add(resolved_target)
+        prepared.append((item, source, target))
+
+    if dry_run:
+        actions.extend(
+            {"source": str(source), "destination": str(target), "status": "planned"}
+            for _item, source, target in prepared
+        )
+        return actions
+
+    completed: list[tuple[Path, Path]] = []
+    records_before = deepcopy(storage.load_media_records_data())
+    try:
+        for item, source, target in prepared:
+            action = {"source": str(source), "destination": str(target)}
+            # Revalidate directly before mutation to catch changes after preflight.
+            error = _validate_intake_item(item, source, target, input_root)
+            if error:
+                raise ValueError(f"Plan changed before apply for {source}: {error}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(source), str(target))
+            completed.append((source, target))
+            actions.append({**action, "status": "done"})
+
+        for item, _source, target in prepared:
+            storage.upsert_media_record({
+                "media_type": item["media_type"],
+                "library_kind": item["library_kind"],
+                "tmdb_id": item["tmdb_id"],
+                "canonical_title": item["canonical_title"],
+                "installed_path": str(target),
+                "match_confidence": item["confidence"],
+                "verified": True,
+            })
+    except Exception:
+        for source, target in reversed(completed):
+            if target.exists() and not source.exists():
+                shutil.move(str(target), str(source))
+        storage.save_media_records_data(records_before)
+        raise
     return actions
 
 
@@ -410,7 +448,7 @@ def _plan_episodic_intake(path: Path, root: Path, episode: dict, client: "tmdb.T
         match = None
     if match is None or not match.tmdb_id:
         return _unmatched_intake_item(path, root, "episodic", "no confident TMDB TV match")
-    existing = storage.find_verified_media_record(match.tmdb_id)
+    existing = storage.find_verified_media_record("episodic", match.tmdb_id)
     if existing and existing.get("library_kind") in {"shows", "anime"}:
         library_kind = existing["library_kind"]
         reason = "existing verified local placement"
@@ -452,6 +490,24 @@ def _unmatched_intake_item(source: Path, root: Path, media_type: str, reason: st
     }
 
 
+def _resolve_plan_selection(items: list[dict], selectors: list[str]) -> list[dict]:
+    selected: list[dict] = []
+    seen: set[int] = set()
+    for selector in selectors:
+        if not selector.strip():
+            raise ValueError("Selector cannot be blank")
+        matches = _select_plan_items(items, selector)
+        if not matches:
+            raise ValueError(f"No plan item matches {selector!r}")
+        for item in matches:
+            index = items.index(item)
+            if index in seen:
+                raise ValueError(f"Plan item {index} was selected more than once")
+            seen.add(index)
+            selected.append(item)
+    return selected
+
+
 def _select_plan_items(items: list[dict], selector: str) -> list[dict]:
     if selector.isdigit() and int(selector) < len(items):
         return [items[int(selector)]]
@@ -459,20 +515,46 @@ def _select_plan_items(items: list[dict], selector: str) -> list[dict]:
     return [item for item in items if needle in item.get("source", "").casefold()]
 
 
+def _resolved_dir(path: Path, label: str) -> Path:
+    if not path.is_dir():
+        raise ValueError(f"{label} does not exist: {path}")
+    return path.resolve(strict=True)
+
+
+def _resolved_or_future_path(path: Path) -> Path:
+    if ".." in path.parts:
+        raise ValueError(f"Path traversal is not allowed: {path}")
+    return path.resolve(strict=False)
+
+
+def _validated_intake_source(item: dict, input_root: Path) -> Path:
+    source = Path(item["source"]).expanduser()
+    if ".." in source.parts:
+        raise ValueError(f"source outside plan input root: {source}")
+    if not source.is_file():
+        raise ValueError(f"source missing: {source}")
+    resolved = source.resolve(strict=True)
+    try:
+        resolved.relative_to(input_root)
+    except ValueError as error:
+        raise ValueError(f"source outside plan input root: {source}") from error
+    return resolved
+
+
 def _validate_intake_item(item: dict, source: Path, target: Path | None, input_root: Path) -> str | None:
     if item.get("validation_state") != "verified" or not item.get("tmdb_id") or target is None:
         return "not a verified intake item"
-    if not source.is_file():
-        return "source missing"
     try:
-        source.relative_to(input_root)
-    except ValueError:
-        return "source outside plan input root"
+        _validated_intake_source(item, input_root)
+    except ValueError as error:
+        return str(error)
     library_kind = item.get("library_kind")
     if library_kind not in {"movies", "shows", "anime"}:
         return "invalid library kind"
     try:
-        target.relative_to(get_media_path(library_kind))
+        root = _resolved_or_future_path(get_media_path(library_kind))
+        resolved_target = _resolved_or_future_path(target)
+        resolved_target.relative_to(root)
     except ValueError:
         return "destination outside configured library"
     if target.exists():

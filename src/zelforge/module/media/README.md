@@ -28,7 +28,7 @@ zelmedia shows rename [--dry-run] [--offline] [--fix-structure] [--yes]
 zelmedia anime rename [--dry-run] [--offline] [--fix-structure] [--yes]
 zelmedia series list|show REF|enrich   # shared store for shows + anime
 
-zelmedia intake plan [--path PATH] --dry-run --out PLAN.json
+zelmedia intake plan [--path PATH] --dry-run --out PLAN.json [--overwrite]
 zelmedia intake plan skip PLAN.json SELECTOR...
 zelmedia intake flag PLAN.json SELECTOR...
 zelmedia intake apply PLAN.json [--dry-run]
@@ -50,18 +50,23 @@ heuristic runs. Unknown or low-confidence items are left in place and marked
 `needs_review` with `selected: false` — they are reported, never auto-moved.
 
 Every plan item records its source, destination, classification, confidence,
-validation state, and a `selected` flag. `intake plan skip PLAN.json
+validation state, and a `selected` flag. `intake plan` refuses to replace an
+existing plan unless `--overwrite` is explicit; its requested `--out` plan is
+the only intentional write during plan generation. `intake plan skip PLAN.json
 SELECTOR...` deselects items by index or source substring without touching
-media files. `intake apply PLAN.json` revalidates every selected item's
-source and destination immediately before moving it (source still exists,
-destination still free, destination still inside its configured library) and
-persists a verified record to `media_records.json` on success.
+media files. `intake apply PLAN.json` resolves and preflights every selected
+source/destination before moving the first file (including duplicate-target
+checks), then revalidates immediately before each move. Sources must resolve
+inside the plan input root and destinations must resolve inside their configured
+library roots; path traversal and symlink escapes are rejected.
 
 Existing-placement precedence also bridges the legacy `movies.json` /
 `series.json` stores: a title already verified and placed by `movies
 rename`, `shows rename`, or `anime rename` wins the same way a
-`media_records.json` entry would, with no backfill step required. Series
-records written before `library_kind` existed default to `"shows"`.
+`media_records.json` entry would, with no backfill step required. Placement
+identity is `(media_type, tmdb_id)` — movie and TV TMDB ids are separate
+namespaces, so same-number movie/TV IDs never collide. Series records written
+before `library_kind` existed default to `"shows"`.
 
 `intake flag PLAN.json SELECTOR...` is a separate, deliberate action — never
 run by `plan` or `apply` on their own — that moves specific flagged items
