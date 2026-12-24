@@ -261,11 +261,41 @@ def save_media_records_data(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def find_verified_media_record(tmdb_id: int | str) -> dict[str, Any] | None:
-    """Return a verified placement by TMDB id, regardless of library kind."""
+    """Return a verified placement by TMDB id, regardless of library kind.
+
+    Checks ``media_records.json`` first (the canonical intake-era store), then
+    bridges into the legacy ``movies.json`` / ``series.json`` stores so a title
+    already verified and placed by ``movies rename`` / ``shows rename`` /
+    ``anime rename`` wins placement the same way, without requiring a backfill.
+    Legacy series records written before ``library_kind`` existed default to
+    ``"shows"`` (the only destination that pipeline ever wrote to).
+    """
     for record in load_media_records_data()["media_records"]:
         if record.get("verified") and str(record.get("tmdb_id")) == str(tmdb_id):
             return record
+
+    for movie in load_movies_data()["movies"]:
+        if (movie.get("match") or {}).get("verified") and movie.get("tmdb_id") is not None and str(movie["tmdb_id"]) == str(tmdb_id):
+            return _legacy_media_record(movie, "movie", "movies")
+
+    for series in load_series_data()["series"]:
+        if (series.get("match") or {}).get("verified") and series.get("tmdb_id") is not None and str(series["tmdb_id"]) == str(tmdb_id):
+            return _legacy_media_record(series, "episodic", series.get("library_kind") or "shows")
+
     return None
+
+
+def _legacy_media_record(record: dict[str, Any], media_type: str, library_kind: str) -> dict[str, Any]:
+    """Shape a ``movies.json`` / ``series.json`` record like a media record."""
+    return {
+        "media_type": media_type,
+        "library_kind": library_kind,
+        "tmdb_id": record.get("tmdb_id"),
+        "canonical_title": record.get("title"),
+        "installed_path": record.get("path"),
+        "match_confidence": (record.get("match") or {}).get("score"),
+        "verified": True,
+    }
 
 
 def upsert_media_record(record: dict[str, Any]) -> dict[str, Any]:

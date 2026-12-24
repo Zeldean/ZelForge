@@ -210,6 +210,18 @@ def skip_intake_plan(plan: str, selectors: list[str] = typer.Argument(..., help=
     typer.echo(f"deselected {len(changed)} item(s)")
 
 
+@intake_app.command("flag")
+def flag_intake_plan(plan: str, selectors: list[str] = typer.Argument(..., help="Item index or source substring.")) -> None:
+    """Deliberately move flagged items into media.needs_review (not automatic)."""
+    try:
+        changed = service.flag_intake_plan_items(plan, selectors)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    for item in changed:
+        typer.echo(f"flagged: {item['source']}")
+    typer.echo(f"moved {len(changed)} item(s) to needs_review")
+
+
 @intake_app.command("apply")
 def apply_intake_plan(plan: str, dry_run: bool = typer.Option(False, "--dry-run", help="Revalidate without moving files.")) -> None:
     """Revalidate and apply the selected, verified items in a saved plan."""

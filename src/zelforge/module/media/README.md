@@ -30,6 +30,7 @@ zelmedia series list|show REF|enrich   # shared store for shows + anime
 
 zelmedia intake plan [--path PATH] --dry-run --out PLAN.json
 zelmedia intake plan skip PLAN.json SELECTOR...
+zelmedia intake flag PLAN.json SELECTOR...
 zelmedia intake apply PLAN.json [--dry-run]
 ```
 
@@ -55,6 +56,16 @@ media files. `intake apply PLAN.json` revalidates every selected item's
 source and destination immediately before moving it (source still exists,
 destination still free, destination still inside its configured library) and
 persists a verified record to `media_records.json` on success.
+
+Existing-placement precedence also bridges the legacy `movies.json` /
+`series.json` stores: a title already verified and placed by `movies
+rename`, `shows rename`, or `anime rename` wins the same way a
+`media_records.json` entry would, with no backfill step required. Series
+records written before `library_kind` existed default to `"shows"`.
+
+`intake flag PLAN.json SELECTOR...` is a separate, deliberate action — never
+run by `plan` or `apply` on their own — that moves specific flagged items
+into `media.needs_review` and deselects them in the saved plan.
 
 ## API key
 

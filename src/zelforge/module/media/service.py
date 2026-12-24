@@ -309,6 +309,38 @@ def skip_intake_plan_items(path: str | Path, selectors: list[str]) -> list[dict]
     return changed
 
 
+def flag_intake_plan_items(path: str | Path, selectors: list[str]) -> list[dict]:
+    """Deliberately move selected plan items into ``media.needs_review``.
+
+    Intake itself never does this automatically -- it is a separate, explicit
+    action the user triggers after inspecting a saved plan. The moved item's
+    ``source`` is updated to its new quarantine path and it is marked
+    unselected so a later ``apply`` on the same plan skips it.
+    """
+    plan = load_intake_plan(path)
+    review_root = get_media_path("needs_review")
+    changed: list[dict] = []
+    for selector in selectors:
+        matches = _select_plan_items(plan["items"], selector)
+        if not matches:
+            raise ValueError(f"No plan item matches {selector!r}")
+        for item in matches:
+            source = Path(item["source"]).expanduser()
+            if not source.is_file():
+                raise ValueError(f"source missing for {item['source']}")
+            review_root.mkdir(parents=True, exist_ok=True)
+            target = _dedupe_target(review_root / source.name)
+            shutil.move(str(source), str(target))
+            item["source"] = str(target)
+            item["destination"] = None
+            item["validation_state"] = "flagged_for_review"
+            item["classification_reason"] = "moved to media.needs_review by user"
+            item["selected"] = False
+            changed.append(item)
+    save_intake_plan(plan, path)
+    return changed
+
+
 def apply_intake_plan(path: str | Path, *, dry_run: bool = False) -> list[dict]:
     """Revalidate then apply selected verified moves from a saved intake plan."""
     plan = load_intake_plan(path)
@@ -986,6 +1018,7 @@ def rename_series_library(
             plan.existing,
             reused=plan.reused,
             client=client,
+            library_kind=library_kind,
         )
 
     return SeriesRenameOutcome(all_actions, used_tmdb=searched, api_key=api_key)
@@ -1174,6 +1207,7 @@ def _persist_series(
     *,
     reused: bool,
     client: "tmdb.TmdbClient | None",
+    library_kind: str = "shows",
 ) -> None:
     now = _now()
     original_name = analysis.folder.name
@@ -1238,6 +1272,7 @@ def _persist_series(
             "source_name": (existing or {}).get("source_name") or original_name,
             "title": title,
             "year": year,
+            "library_kind": library_kind,
             "match": match_block,
             "local": {
                 "seasons_on_disk": seasons_on_disk,
