@@ -289,11 +289,13 @@ def rename_movies(
     searched = False
 
     plans: list[_Plan] = []
+    claimed: set[Path] = set()
     for path in sorted(p for p in root.iterdir() if is_video_file(p)):
         analysis = naming.analyze(path)
 
         # 2. already canonical
         if analysis.is_ready:
+            claimed.add(path)
             plans.append(
                 _Plan(
                     FileAction("rename", path, path, "unchanged", "already named")
@@ -306,7 +308,7 @@ def rename_movies(
             target = naming.reformat_close_enough(path, analysis)
             plans.append(
                 _Plan(
-                    _plan_action(path, target),
+                    _plan_action(path, target, claimed),
                     method="offline",
                     verified=False,
                     title=analysis.offline_title,
@@ -330,7 +332,7 @@ def rename_movies(
             )
             plans.append(
                 _Plan(
-                    _plan_action(path, target),
+                    _plan_action(path, target, claimed),
                     method="tmdb",
                     verified=True,
                     title=existing["title"],
@@ -358,7 +360,7 @@ def rename_movies(
             )
             plans.append(
                 _Plan(
-                    _plan_action(path, target),
+                    _plan_action(path, target, claimed),
                     method="tmdb",
                     verified=True,
                     title=match.title,
@@ -373,7 +375,7 @@ def rename_movies(
         if target is not None:
             plans.append(
                 _Plan(
-                    _plan_action(path, target),
+                    _plan_action(path, target, claimed),
                     method="offline",
                     verified=False,
                     title=analysis.offline_title,
@@ -407,16 +409,38 @@ def rename_movies(
     return RenameOutcome(actions, used_tmdb=searched, api_key=api_key)
 
 
-def _plan_action(source: Path, target: Path) -> FileAction:
+def _plan_action(source: Path, target: Path, claimed: set[Path]) -> FileAction:
     action = FileAction("rename", source, target)
     if target == source:
         action.status = "unchanged"
-    elif target.exists() and not _same_file(source, target):
-        action.status = "skipped"
-        action.reason = "target exists"
-    else:
-        action.status = "planned"
+        claimed.add(target)
+        return action
+
+    conflict = target in claimed or (target.exists() and not _same_file(source, target))
+    if conflict:
+        target = _dedupe_movie_target(source, target, claimed)
+        action.target = target
+
+    action.status = "planned"
+    claimed.add(target)
     return action
+
+
+def _dedupe_movie_target(source: Path, target: Path, claimed: set[Path]) -> Path:
+    """Return ``target`` with ``-2``, ``-3``, ... appended after the year.
+
+    Used when ``target`` is already taken by another file on disk, or by another
+    file planned for rename in this same run -- e.g. two differently-named copies
+    of the same movie. ``Title_(YYYY).ext`` becomes ``Title_(YYYY)-2.ext``.
+    """
+    counter = 2
+    while True:
+        candidate = target.with_name(f"{target.stem}-{counter}{target.suffix}")
+        if candidate not in claimed and (
+            not candidate.exists() or _same_file(source, candidate)
+        ):
+            return candidate
+        counter += 1
 
 
 def _same_file(left: Path, right: Path) -> bool:

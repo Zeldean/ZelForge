@@ -154,13 +154,30 @@ def test_confirm_false_cancels_all(tmp_path, fake):
     assert _movies() == []
 
 
-def test_target_exists_is_skipped(tmp_path, fake):
+def test_target_exists_gets_deduped_suffix(tmp_path, fake):
     folder = _folder(tmp_path, "The Matrix 1999.mkv", "The_Matrix_(1999).mkv")
     outcome = service.rename_movies(folder, confirm=None)
 
-    skipped = [a for a in outcome.actions if a.source.name == "The Matrix 1999.mkv"]
-    assert skipped[0].status == "skipped"
-    assert skipped[0].reason == "target exists"
+    planned = [a for a in outcome.actions if a.source.name == "The Matrix 1999.mkv"]
+    assert planned[0].status == "done"
+    assert planned[0].target.name == "The_Matrix_(1999)-2.mkv"
+    assert (folder / "The_Matrix_(1999).mkv").exists()
+    assert (folder / "The_Matrix_(1999)-2.mkv").exists()
+
+
+def test_multiple_duplicates_get_incrementing_suffixes(tmp_path, fake):
+    folder = _folder(
+        tmp_path,
+        "The Matrix 1999.mkv",
+        "The.Matrix.1999.720p.mkv",
+        "The_Matrix_(1999).mkv",
+    )
+    outcome = service.rename_movies(folder, confirm=None)
+
+    assert all(a.status in ("done", "unchanged") for a in outcome.actions)
+    assert (folder / "The_Matrix_(1999).mkv").exists()
+    assert (folder / "The_Matrix_(1999)-2.mkv").exists()
+    assert (folder / "The_Matrix_(1999)-3.mkv").exists()
 
 
 def test_no_key_skips_files_that_need_tmdb(tmp_path, no_key):

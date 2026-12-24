@@ -29,6 +29,10 @@ _OBJECTS = {
         "schema_version": 1,
         "description": "This is the list of all the sessions of the various timers.",
     },
+    "macros": {
+        "schema_version": 1,
+        "description": "Named sequences of stop/start actions, e.g. a lunch switch.",
+    },
 }
 
 
@@ -58,18 +62,21 @@ def init() -> dict:
 
 def get_timers() -> list[dict]:
     """Return all timer definitions."""
+    _ensure_object("timers")
     data = _load_object("timers")
     return data["timers"]
 
 
 def get_sessions() -> list[dict]:
     """Return all timer sessions."""
+    _ensure_object("sessions")
     data = _load_object("sessions")
     return data["sessions"]
 
 
 def get_sessions_data() -> dict:
     """Return the full sessions storage object."""
+    _ensure_object("sessions")
     return _load_object("sessions")
 
 
@@ -88,6 +95,7 @@ def add_timer(
 ) -> dict:
     """Add one timer definition and return the new timer."""
     _require_text(name, "Timer name")
+    _ensure_object("timers")
     data = _load_object("timers")
 
     timer = {
@@ -123,6 +131,7 @@ def add_session(
     if not _timer_exists(timer_id):
         raise ValueError(f"Timer does not exist: {timer_id}")
 
+    _ensure_object("sessions")
     data = _load_object("sessions")
 
     session = {
@@ -138,6 +147,66 @@ def add_session(
     _save_object("sessions", data)
 
     return session
+
+
+def get_macros() -> list[dict]:
+    """Return all switch macros."""
+    _ensure_object("macros")
+    data = _load_object("macros")
+    return data["macros"]
+
+
+def add_macro(code: str, name: str, actions: list[dict]) -> dict:
+    """Add one macro (an ordered list of stop/start actions) and return it."""
+    _require_text(code, "Macro code")
+    _require_text(name, "Macro name")
+    # Local import avoids an import cycle: service uses this storage module.
+    from .service import validate_macro_actions
+
+    validate_macro_actions(actions)
+
+    _ensure_object("macros")
+    data = _load_object("macros")
+
+    created_at = _now()
+    macro = {
+        "id": str(uuid4()),
+        "schema_version": 1,
+        "code": code,
+        "name": name,
+        "actions": actions,
+        "created_at": created_at,
+        "updated_at": created_at,
+    }
+
+    data["macros"].append(macro)
+    _save_object("macros", data)
+
+    return macro
+
+
+def remove_macro(macro_id: str) -> dict:
+    """Remove one macro by id and return the removed macro."""
+    _ensure_object("macros")
+    data = _load_object("macros")
+
+    for index, macro in enumerate(data["macros"]):
+        if macro.get("id") == macro_id:
+            removed = data["macros"].pop(index)
+            _save_object("macros", data)
+            return removed
+
+    raise ValueError(f"Unknown macro: {macro_id}")
+
+
+def _ensure_object(name: str) -> None:
+    """Create a storage object's JSON file if it doesn't exist yet.
+
+    Lets features added after a user's first `init` (like macros) work
+    without requiring them to rerun init.
+    """
+    if not _get_object_path(name).exists():
+        _create_object(name)
 
 
 def append_log_event(event: dict) -> dict:

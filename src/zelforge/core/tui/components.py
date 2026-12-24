@@ -342,3 +342,101 @@ class TagPickerScreen(ModalScreen[str | None]):
             return
 
         self.dismiss(self._current_options[index]["value"])
+
+
+def _title_picker_options(
+    recent_titles: list[str],
+    default_title: str,
+    filter_text: str,
+) -> list[dict]:
+    query = filter_text.strip().lower()
+    default_title = default_title.strip()
+    options: list[dict] = []
+
+    if not query and default_title:
+        options.append({"kind": "title", "value": default_title})
+
+    for title in recent_titles:
+        if title == default_title:
+            continue
+        if not query or query in title.lower():
+            options.append({"kind": "title", "value": title})
+
+    exact = any(option["value"].lower() == query for option in options if query)
+    if query and not exact:
+        options.append({"kind": "new", "value": filter_text.strip()})
+
+    return options or [{"kind": "new", "value": filter_text.strip() or default_title}]
+
+
+def _title_option_label(option: dict) -> str:
+    if option["kind"] == "new":
+        return f'use "{option["value"]}"'
+
+    return option["value"]
+
+
+class TitlePickerScreen(ModalScreen[str | None]):
+    """Type-to-filter picker for a session title, seeded with that timer's
+    most used/most recently used titles."""
+
+    DEFAULT_CSS = """
+    TitlePickerScreen {
+        align: center middle;
+    }
+    TitlePickerScreen > Vertical {
+        width: 50;
+        height: 16;
+        border: round $accent;
+        padding: 1 2;
+        background: $surface;
+    }
+    TitlePickerScreen Input {
+        margin-bottom: 1;
+    }
+    TitlePickerScreen OptionList {
+        height: 1fr;
+    }
+    """
+
+    def __init__(self, recent_titles: list[str], default_title: str = "") -> None:
+        super().__init__()
+        self._recent_titles = recent_titles
+        self._default_title = default_title
+        self._current_options: list[dict] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Input(placeholder="type to filter or enter a new title", id="filter")
+            yield OptionList(id="options")
+
+    def on_mount(self) -> None:
+        self._refresh_options("")
+        self.query_one("#filter", Input).focus()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        self._refresh_options(event.value)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        options = self.query_one("#options", OptionList)
+        self._choose(options.highlighted or 0)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self._choose(event.index)
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+    def _refresh_options(self, query: str) -> None:
+        self._current_options = _title_picker_options(self._recent_titles, self._default_title, query)
+        options = self.query_one("#options", OptionList)
+        options.clear_options()
+        for option in self._current_options:
+            options.add_option(Option(_title_option_label(option)))
+
+    def _choose(self, index: int | None) -> None:
+        if index is None or index >= len(self._current_options):
+            self.dismiss(None)
+            return
+
+        self.dismiss(self._current_options[index]["value"])
