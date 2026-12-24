@@ -74,3 +74,22 @@ def test_unverified_stored_tmdb_id_does_not_authorize_special_routing(tmp_path):
     )
 
     assert numbers == {}
+
+
+def test_special_word_in_a_normal_sxxexx_episode_is_not_reclassified(tmp_path):
+    folder = tmp_path / "Show"
+    episode = folder / "Season_01" / "Show.S01E03.A.Special.Episode.mkv"
+    episode.parent.mkdir(parents=True)
+    episode.write_bytes(b"x")
+
+    analysis = series_naming.analyze(folder)
+
+    assert analysis.special_files == []
+    assert analysis.season_episode_files[1][0].episode == 3
+
+
+def test_underscore_delimited_ova_is_detected_with_its_number():
+    special = series_naming.special_from_filename(Path("Show_OVA_03.mkv"), 1)
+
+    assert special is not None
+    assert special.number_hint == 3

@@ -133,8 +133,10 @@ def build_episode_name(file_path: Path, series_name: str, episode: dict) -> str:
 
 
 def special_from_filename(path: Path, season: int) -> SpecialFile | None:
-    """Recognize a labelled OVA/OAD/special without inventing an episode number."""
-    marker = re.search(r"(?i)\b(?:ova|oad|special)\b", path.stem)
+    """Recognize a labelled OVA/OAD/special without stealing normal episodes."""
+    if re.search(r"(?i)(?:^|[._\s-])S\s*\d{1,2}\s*[-_ ]?\s*E\s*\d{1,3}\b", path.stem):
+        return None
+    marker = re.search(r"(?i)(?:^|[._\s-])(?:ova|oad|special)(?=$|[._\s-])", path.stem)
     if marker is None:
         return None
     trailing = path.stem[marker.end():]
