@@ -13,11 +13,13 @@ from pathlib import Path
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Footer, Header, Label, ListItem, ListView, Static
+from textual.screen import ModalScreen
+from textual.widgets import Footer, Header, Label, ListItem, ListView, OptionList, Static
+from textual.widgets.option_list import Option
 
-from zelforge.core.tui.components import PromptScreen
+from zelforge.core.tui.components import ConfirmScreen, PromptScreen, TitlePickerScreen
 
-from . import service
+from . import service, storage
 
 
 def run() -> None:
@@ -111,6 +113,193 @@ class SessionCard(Vertical):
         self.query_one("#session-meta", Static).update(f"{started} -> {stopped}    {duration}")
 
 
+class MacroListScreen(ModalScreen[None]):
+    """Browse, run, add, and remove switch macros."""
+
+    DEFAULT_CSS = """
+    MacroListScreen {
+        align: center middle;
+    }
+    MacroListScreen > Vertical {
+        width: 60;
+        height: 20;
+        border: round $accent;
+        padding: 1 2;
+        background: $surface;
+    }
+    MacroListScreen OptionList {
+        height: 1fr;
+    }
+    MacroListScreen #macro-hint {
+        color: $text-muted;
+    }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._macros: list[dict] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Macros", id="macro-title")
+            yield OptionList(id="macro-options")
+            yield Static("enter run   a add   d delete   esc close", id="macro-hint")
+
+    def on_mount(self) -> None:
+        self._refresh()
+        self.query_one("#macro-options", OptionList).focus()
+
+    def key_escape(self) -> None:
+        self.dismiss(None)
+
+    def key_a(self) -> None:
+        self._start_add()
+
+    def key_d(self) -> None:
+        options = self.query_one("#macro-options", OptionList)
+        if not self._macros or options.highlighted is None:
+            return
+
+        macro = self._macros[options.highlighted]
+
+        def handle(confirmed: bool) -> None:
+            if confirmed:
+                storage.remove_macro(macro["id"])
+                self._refresh()
+
+        self.app.push_screen(ConfirmScreen(f"Delete macro {macro['code']}?"), handle)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self._run(event.index)
+
+    def _refresh(self) -> None:
+        self._macros = storage.get_macros()
+        options = self.query_one("#macro-options", OptionList)
+        options.clear_options()
+
+        if not self._macros:
+            options.add_option(Option("no macros yet - press a to add one", disabled=True))
+            return
+
+        for macro in self._macros:
+            summary = ", ".join(service.describe_action(action) for action in macro["actions"])
+            options.add_option(Option(f"{macro['code']}  {macro['name']}  [{summary}]"))
+
+    def _run(self, index: int | None) -> None:
+        if index is None or not self._macros or index >= len(self._macros):
+            return
+
+        macro = self._macros[index]
+        prompt_actions = [
+            (i, action)
+            for i, action in enumerate(macro["actions"])
+            if action.get("type") == "start" and action.get("prompt")
+        ]
+        overrides: dict[int, str] = {}
+
+        def execute() -> None:
+            try:
+                result = service.run_macro(
+                    macro["id"],
+                    resolve_title=lambda i, timer, default: overrides.get(i, default),
+                )
+            except ValueError as error:
+                self.app.notify(str(error), severity="error")
+                return
+
+            parts = []
+            for item in result["results"]:
+                if item["type"] == "stop" and item["result"]:
+                    parts.append(f"stopped {item['timer']['name']}")
+                elif item["type"] == "start":
+                    parts.append(f"started {item['timer']['name']}: {item['result']['title']}")
+
+            self.app.notify("; ".join(parts) or "macro ran (no changes)", timeout=3)
+            self.dismiss(None)
+
+        def ask(position: int) -> None:
+            if position >= len(prompt_actions):
+                execute()
+                return
+
+            action_index, action = prompt_actions[position]
+            try:
+                timer = service.find_timer(action["timer"])
+            except ValueError as error:
+                self.app.notify(str(error), severity="error")
+                return
+
+            default = service.get_last_session_title(timer["id"]) or ""
+            recent = service.get_recent_titles(timer["id"])
+
+            def handle(value: str | None) -> None:
+                if value is None:
+                    return  # cancelled -> abort the whole macro
+                if value:
+                    overrides[action_index] = value
+                ask(position + 1)
+
+            self.app.push_screen(
+                TitlePickerScreen(recent_titles=recent, default_title=default),
+                handle,
+            )
+
+        ask(0)
+
+    def _start_add(self) -> None:
+        def handle_start(code: str, name: str, stops: list[str], value: str | None) -> None:
+            if value is None:
+                return
+
+            ref, _, title = value.partition(":")
+            ref = ref.strip()
+            if not ref:
+                return
+
+            actions = [{"type": "stop", "timer": stop} for stop in stops]
+            start_action = {"type": "start", "timer": ref}
+            title = title.strip()
+            if title == "?":
+                start_action["prompt"] = True
+            elif title:
+                start_action["title"] = title
+            actions.append(start_action)
+
+            try:
+                storage.add_macro(code=code, name=name, actions=actions)
+            except ValueError as error:
+                self.app.notify(str(error), severity="error")
+            self._refresh()
+
+        def handle_stops(code: str, name: str, value: str | None) -> None:
+            if value is None:
+                return
+
+            stops = [ref.strip() for ref in value.split(",") if ref.strip()]
+            self.app.push_screen(
+                PromptScreen("Start timer (REF, REF:Title, or REF:? to ask on run)"),
+                lambda v: handle_start(code, name, stops, v),
+            )
+
+        def handle_name(code: str, value: str | None) -> None:
+            if value is None:
+                return
+
+            name = value or code
+            self.app.push_screen(
+                PromptScreen("Stop timer refs, comma-separated (optional)"),
+                lambda v: handle_stops(code, name, v),
+            )
+
+        def handle_code(value: str | None) -> None:
+            if not value:
+                return
+
+            self.app.push_screen(PromptScreen("Macro name", default=value), lambda v: handle_name(value, v))
+
+        self.app.push_screen(PromptScreen("Macro code"), handle_code)
+
+
 class TimerApp(App):
     """Browse timers, review sessions, and start/stop the selected one."""
 
@@ -125,6 +314,7 @@ class TimerApp(App):
         ("g", "set_range", "Set Range"),
         ("r", "refresh", "Refresh"),
         ("s", "toggle_selected", "Start/Stop"),
+        ("m", "macros", "Macros"),
         ("colon", "command_palette", "Commands"),
         ("q", "quit", "Quit"),
     ]
@@ -336,6 +526,9 @@ class TimerApp(App):
 
         self.push_screen(PromptScreen("Start date", default=self.start_date.isoformat()), handle_start)
 
+    def action_macros(self) -> None:
+        self.push_screen(MacroListScreen(), lambda _: self.refresh_data(preserve_selection=True))
+
     def action_refresh(self) -> None:
         self.refresh_data(preserve_selection=True)
         self.notify("refreshed", timeout=1)
@@ -386,7 +579,11 @@ class TimerApp(App):
             self.end_date = date.today()
             self.refresh_data(preserve_selection=True)
 
-        self.push_screen(PromptScreen("Session title", default=timer.get("name") or ""), handle)
+        recent_titles = service.get_recent_titles(timer_ref)
+        self.push_screen(
+            TitlePickerScreen(recent_titles=recent_titles, default_title=timer.get("name") or ""),
+            handle,
+        )
 
     def _is_single_day(self) -> bool:
         return self.start_date == self.end_date

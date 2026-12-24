@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from datetime import datetime
 
 import typer
@@ -10,6 +11,9 @@ from zelforge.module.timer import storage
 
 app = typer.Typer(help="Timer commands.")
 cli = app
+
+macro_app = typer.Typer(help="Switch macros: named sequences of stop/start actions.")
+app.add_typer(macro_app, name="macro")
 
 
 @app.callback(invoke_without_command=True)
@@ -65,10 +69,20 @@ def list_timers(show_archived: bool = typer.Option(False, "--archived")) -> None
 def start(
     timer_ref: str,
     title: str | None = typer.Option(None, help="Session title."),
+    at: str | None = typer.Option(
+        None,
+        "--datetime",
+        help=(
+            "Backdate this start to a local datetime instead of now. Accepts "
+            "YYYY-MM-DD, YYYY-MM-DDTHH, YYYY-MM-DDTHH:MM, or YYYY-MM-DDTHH:MM:SS; "
+            "any component finer than what you give (seconds, minutes, hour) "
+            "is randomised."
+        ),
+    ),
 ) -> None:
     """Start a new timer session in the live log."""
     try:
-        session = service.start_timer(timer_ref, title=title)
+        session = service.start_timer(timer_ref, title=title, at=at)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
 
@@ -88,10 +102,17 @@ def resume() -> None:
 
 
 @app.command()
-def stop(timer_ref: str) -> None:
+def stop(
+    timer_ref: str,
+    at: str | None = typer.Option(
+        None,
+        "--datetime",
+        help="Backdate this stop to a local datetime instead of now (same rules as `start --datetime`).",
+    ),
+) -> None:
     """Stop a timer's active session in the live log."""
     try:
-        session = service.stop_timer(timer_ref)
+        session = service.stop_timer(timer_ref, at=at)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
 
@@ -99,6 +120,134 @@ def stop(timer_ref: str) -> None:
         f"stopped {session['timer']['name']}: "
         f"{session['title']} ({session['duration_seconds']}s)"
     )
+
+
+@app.command()
+def switch(
+    from_timer: str = typer.Argument(..., metavar="FROM"),
+    to_timer: str = typer.Argument(..., metavar="TO"),
+    title: str | None = typer.Option(None, "--title", help="Session title for the started timer."),
+) -> None:
+    """Stop FROM (if running) and start TO. e.g. zeltimer switch 10 1 --title Lunch"""
+    try:
+        result = service.switch_timer(from_timer, to_timer, title=title)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    if result["stopped"]:
+        typer.echo(f"stopped {result['stopped']['timer']['name']}")
+
+    typer.echo(f"started {result['started']['timer']['name']}: {result['started']['title']}")
+
+
+@app.command()
+def titles(
+    timer_ref: str,
+    limit: int = typer.Option(8, "--limit", help="Maximum titles to show."),
+) -> None:
+    """List a timer's past session titles, most used/most recent first."""
+    try:
+        values = service.get_recent_titles(timer_ref, limit=limit)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    for title in values:
+        typer.echo(title)
+
+
+@macro_app.command("add")
+def macro_add(
+    code: str,
+    stop: list[str] = typer.Option([], "--stop", help="Timer ref to stop (repeatable)."),
+    start: list[str] = typer.Option(
+        [],
+        "--start",
+        help="Timer ref to start (repeatable). REF:Title sets a fixed title; "
+        "REF:? asks at run time, defaulting to the timer's last session title.",
+    ),
+    name: str | None = typer.Option(None, "--name", help="Macro display name (defaults to code)."),
+) -> None:
+    """Create a macro. e.g. zeltimer macro add lunch --stop 10 --start 1:Lunch
+
+    Use REF:? for a start whose title you pick when the macro runs, e.g.
+    zeltimer macro add eol --stop 1 --start 10:?
+    """
+    actions = _parse_macro_actions(stop, start)
+    try:
+        macro = storage.add_macro(code=code, name=name or code, actions=actions)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    typer.echo(f"created macro {macro['code']}: {macro['name']}")
+
+
+@macro_app.command("list")
+def macro_list() -> None:
+    """List macros."""
+    macros = storage.get_macros()
+    if not macros:
+        typer.echo("no macros")
+        return
+
+    for macro in macros:
+        summary = ", ".join(service.describe_action(action) for action in macro["actions"])
+        typer.echo(f"{macro['code']}  {macro['name']}  [{summary}]")
+
+
+@macro_app.command("remove")
+def macro_remove(macro_ref: str) -> None:
+    """Remove a macro by code or id."""
+    try:
+        macro = service.find_macro(macro_ref)
+        storage.remove_macro(macro["id"])
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    typer.echo(f"removed macro {macro['code']}")
+
+
+@macro_app.command("run")
+def macro_run(macro_ref: str) -> None:
+    """Run a macro's stop/start actions."""
+
+    def resolve_title(index: int, timer: dict, default: str | None) -> str | None:
+        # A prompted start in a non-interactive run (cron, /schedule) just
+        # takes the default (the timer's last session title).
+        if not sys.stdin.isatty():
+            return None
+
+        return typer.prompt(f"{timer['name']} title", default=default or "")
+
+    try:
+        result = service.run_macro(macro_ref, resolve_title=resolve_title)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    for item in result["results"]:
+        if item["type"] == "stop" and item["result"]:
+            typer.echo(f"stopped {item['timer']['name']}")
+        elif item["type"] == "start":
+            typer.echo(f"started {item['timer']['name']}: {item['result']['title']}")
+
+
+def _parse_macro_actions(stop_refs: list[str], start_specs: list[str]) -> list[dict]:
+    """Build a macro's action list: all stops first, then all starts, in the
+    order given. A start spec may be REF, REF:Title, or REF:? (ask at run
+    time, defaulting to the timer's last session title)."""
+    actions = [{"type": "stop", "timer": ref} for ref in stop_refs]
+
+    for spec in start_specs:
+        ref, _, title = spec.partition(":")
+        action = {"type": "start", "timer": ref.strip()}
+        title = title.strip()
+        if title == "?":
+            action["prompt"] = True
+        elif title:
+            action["title"] = title
+
+        actions.append(action)
+
+    return actions
 
 
 @app.command()

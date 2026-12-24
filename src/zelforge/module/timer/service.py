@@ -1,23 +1,83 @@
 from __future__ import annotations
 
+import random
 from datetime import date, datetime, time, timezone
 from uuid import NAMESPACE_URL, uuid5
 
 from . import storage
 
 
-def start_timer(timer_ref: str, title: str | None = None) -> dict:
-    """Start a timer by appending a start event to the live log."""
+# Tried most precise first, since a less precise format can still (wrongly)
+# match a truncated prefix of a more precise string otherwise.
+_BACKDATE_FORMATS = [
+    ("%Y-%m-%dT%H:%M:%S", "second"),
+    ("%Y-%m-%d %H:%M:%S", "second"),
+    ("%Y-%m-%dT%H:%M", "minute"),
+    ("%Y-%m-%d %H:%M", "minute"),
+    ("%Y-%m-%dT%H", "hour"),
+    ("%Y-%m-%d %H", "hour"),
+    ("%Y-%m-%d", "day"),
+]
+
+
+def parse_backdated_datetime(text: str) -> str:
+    """Parse a local datetime string of any precision from a bare date down
+    to whole seconds, randomizing whichever components are finer than what
+    was given — a bare hour randomizes its minute and second, a bare date
+    randomizes its whole time of day, and so on. Returns a UTC ISO
+    timestamp in the same shape as the rest of the timer log.
+    """
+    text = text.strip()
+
+    for format_text, precision in _BACKDATE_FORMATS:
+        try:
+            parsed = datetime.strptime(text, format_text)
+        except ValueError:
+            continue
+
+        if precision == "day":
+            parsed = parsed.replace(
+                hour=random.randint(0, 23),
+                minute=random.randint(0, 59),
+                second=random.randint(0, 59),
+            )
+        elif precision == "hour":
+            parsed = parsed.replace(minute=random.randint(0, 59), second=random.randint(0, 59))
+        elif precision == "minute":
+            parsed = parsed.replace(second=random.randint(0, 59))
+
+        # No format ever carries microseconds, so always randomize them —
+        # otherwise every backdated entry would stand out with a suspicious
+        # exact .000000.
+        parsed = parsed.replace(microsecond=random.randint(0, 999999))
+
+        # `parsed` is naive; astimezone() on a naive datetime treats it as
+        # local wall-clock time (DST-correct for that date) before converting.
+        return parsed.astimezone(timezone.utc).isoformat()
+
+    raise ValueError(
+        f"Invalid datetime '{text}'. Use YYYY-MM-DD, YYYY-MM-DDTHH, "
+        "YYYY-MM-DDTHH:MM, or YYYY-MM-DDTHH:MM:SS."
+    )
+
+
+def start_timer(timer_ref: str, title: str | None = None, at: str | None = None) -> dict:
+    """Start a timer by appending a start event to the live log.
+
+    `at` optionally backdates the event — see `parse_backdated_datetime`.
+    """
     timer = find_timer(timer_ref)
     active = get_active_session_for_timer(timer["id"])
+    started_at = parse_backdated_datetime(at) if at else _now()
+    _require_not_future(started_at, "Start")
     if active:
-        stop_timer(timer["id"])
+        _stop_active_timer(timer, active, started_at)
 
     event = {
         "event": "start",
         "timer_id": timer["id"],
         "title": title or timer["name"],
-        "created_at": _now(),
+        "created_at": started_at,
     }
     storage.append_log_event(event)
 
@@ -28,14 +88,26 @@ def start_timer(timer_ref: str, title: str | None = None) -> dict:
     }
 
 
-def stop_timer(timer_ref: str) -> dict:
-    """Stop one timer by appending a stop event to the live log."""
+def stop_timer(timer_ref: str, at: str | None = None) -> dict:
+    """Stop one timer by appending a stop event to the live log.
+
+    `at` optionally backdates the event — see `parse_backdated_datetime`.
+    """
     timer = find_timer(timer_ref)
     active = get_active_session_for_timer(timer["id"])
     if not active:
         raise ValueError(f"No active session for timer: {timer_ref}")
 
-    stopped_at = _now()
+    stopped_at = parse_backdated_datetime(at) if at else _now()
+    _require_not_future(stopped_at, "Stop")
+    return _stop_active_timer(timer, active, stopped_at)
+
+
+def _stop_active_timer(timer: dict, active: dict, stopped_at: str) -> dict:
+    """Append a stop event for an already-resolved active session."""
+    if _parse_timestamp(stopped_at) < _parse_timestamp(active["started_at"]):
+        raise ValueError("Stop time cannot be before the session's start time")
+
     event = {
         "event": "stop",
         "timer_id": timer["id"],
@@ -49,6 +121,195 @@ def stop_timer(timer_ref: str) -> dict:
         "stopped_at": stopped_at,
         "duration_seconds": _duration_seconds(active["started_at"], stopped_at),
     }
+
+
+def _require_not_future(timestamp: str, label: str) -> None:
+    if _parse_timestamp(timestamp) > datetime.now(timezone.utc):
+        raise ValueError(f"{label} time cannot be in the future")
+
+
+def switch_timer(from_ref: str, to_ref: str, title: str | None = None) -> dict:
+    """Stop `from_ref` (only if it's actually running) and start `to_ref`."""
+    from_timer = find_timer(from_ref)
+    # Resolve the destination before writing a stop event, so a typo cannot
+    # leave the source timer unexpectedly stopped.
+    to_timer = find_timer(to_ref)
+    active = get_active_session_for_timer(from_timer["id"])
+    stop_result = stop_timer(from_ref) if active else None
+    start_result = start_timer(to_timer["id"], title=title)
+
+    return {"stopped": stop_result, "started": start_result}
+
+
+def find_macro(macro_ref: str) -> dict:
+    """Find a macro by id or code."""
+    _require_text(macro_ref, "Macro")
+
+    for macro in storage.get_macros():
+        if macro.get("id") == macro_ref or macro.get("code") == macro_ref:
+            return macro
+
+    raise ValueError(f"Unknown macro: {macro_ref}")
+
+
+def run_macro(macro_ref: str, resolve_title=None) -> dict:
+    """Run a macro's stop/start actions in order.
+
+    Stop actions are tolerant of the timer already being stopped; start
+    actions use the timer's name as a title when the action has none.
+
+    A start action flagged `"prompt": true` asks for its title at run time,
+    defaulting to the timer's most recent session title (i.e. "resume the
+    last session"). `resolve_title(index, timer, default)` supplies that
+    answer — a CLI text prompt, a TUI picker — and may return None/"" to
+    accept the default. With no `resolve_title` the default is used as-is,
+    so scheduled/cron runs still work unattended.
+    """
+    macro = find_macro(macro_ref)
+    actions = validate_macro_actions(macro["actions"])
+    results = []
+
+    for index, action in enumerate(actions):
+        action_type = action.get("type")
+        timer = action["resolved_timer"]
+        timer_ref = timer["id"]
+
+        if action_type == "stop":
+            active = get_active_session_for_timer(timer["id"])
+            result = stop_timer(timer_ref) if active else None
+            results.append({"type": "stop", "timer": timer, "result": result})
+        elif action_type == "start":
+            title = action.get("title")
+            if action.get("prompt"):
+                default = get_last_session_title(timer["id"])
+                title = default
+                if resolve_title is not None:
+                    chosen = resolve_title(index, timer, default)
+                    if chosen and chosen.strip():
+                        title = chosen.strip()
+            result = start_timer(timer_ref, title=title)
+            results.append({"type": "start", "timer": result["timer"], "result": result})
+        else:
+            raise ValueError(f"Unknown macro action type: {action_type}")
+
+    return {"macro": macro, "results": results}
+
+
+def validate_macro_actions(actions: list[dict]) -> list[dict]:
+    """Validate macro actions and resolve every timer before execution.
+
+    Resolving the complete sequence before writing the first event prevents a
+    malformed (including legacy) macro from partially applying.
+    """
+    if not isinstance(actions, list) or not actions:
+        raise ValueError("Macro must have at least one action")
+
+    validated = []
+    for action in actions:
+        if not isinstance(action, dict):
+            raise ValueError("Macro actions must be objects")
+
+        action_type = action.get("type")
+        if action_type not in {"stop", "start"}:
+            raise ValueError(f"Unknown macro action type: {action_type}")
+
+        timer_ref = action.get("timer")
+        if not isinstance(timer_ref, str) or not timer_ref.strip():
+            raise ValueError("Macro action timer cannot be blank")
+
+        title = action.get("title")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("Macro action title must be text")
+        if action.get("prompt") is not None and not isinstance(action["prompt"], bool):
+            raise ValueError("Macro action prompt must be true or false")
+
+        validated.append({**action, "resolved_timer": find_timer(timer_ref)})
+
+    return validated
+
+
+def describe_action(action: dict) -> str:
+    """Human-readable summary of one macro action, e.g. 'stop 10' or 'start 1:Lunch'."""
+    if action["type"] == "stop":
+        return f"stop {action['timer']}"
+
+    if action.get("prompt"):
+        return f"start {action['timer']}:?"
+
+    title = action.get("title")
+    return f"start {action['timer']}" + (f":{title}" if title else "")
+
+
+def get_recent_titles(timer_ref: str, limit: int = 8) -> list[str]:
+    """Return this timer's past session titles, ranked by use count then
+    most-recent use (frecency)."""
+    timer = find_timer(timer_ref)
+    timer_id = timer["id"]
+    stats: dict[str, dict] = {}
+
+    for session in storage.get_sessions():
+        _record_title_use(stats, session, timer_id)
+
+    for session in _closed_sessions_from_events(storage.read_log_events()):
+        _record_title_use(stats, session, timer_id)
+
+    ranked = sorted(
+        stats.values(),
+        key=lambda item: (item["count"], item["last_used"]),
+        reverse=True,
+    )
+    return [item["title"] for item in ranked[:limit]]
+
+
+def get_last_session_title(timer_ref: str) -> str | None:
+    """Return the title of this timer's most recently started session
+    (saved, closed in the log, or still active), or None if it has none.
+
+    "Most recent" is by start time, not frecency — this is what "resume the
+    last session" means.
+    """
+    timer = find_timer(timer_ref)
+    timer_id = timer["id"]
+
+    events = storage.read_log_events()
+    candidates = [
+        *storage.get_sessions(),
+        *_closed_sessions_from_events(events),
+        *_active_sessions_from_events(events),
+    ]
+
+    best_started = None
+    best_title = None
+    for session in candidates:
+        if session.get("timer_id") != timer_id:
+            continue
+
+        title = (session.get("title") or "").strip()
+        started_at = session.get("started_at")
+        if not title or not started_at:
+            continue
+
+        started = _parse_timestamp(started_at)
+        if best_started is None or started > best_started:
+            best_started = started
+            best_title = title
+
+    return best_title
+
+
+def _record_title_use(stats: dict, session: dict, timer_id: str) -> None:
+    if session.get("timer_id") != timer_id:
+        return
+
+    title = (session.get("title") or "").strip()
+    started_at = session.get("started_at")
+    if not title or not started_at:
+        return
+
+    entry = stats.setdefault(title, {"title": title, "count": 0, "last_used": started_at})
+    entry["count"] += 1
+    if started_at > entry["last_used"]:
+        entry["last_used"] = started_at
 
 
 def save_closed_sessions() -> dict:

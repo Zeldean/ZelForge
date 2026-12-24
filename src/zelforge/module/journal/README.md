@@ -1,47 +1,23 @@
 # Journal Module
 
-## Purpose
+Quick markdown note capture with inline `#tags`, explicit tags, and an
+optional shared domain. Vault-aware features (daily notes, indexing) are
+planned but not yet built.
 
-The journal module captures notes and indexes markdown files in the user's
-vault.
-
-It should support quick note capture from the CLI, but it should also understand
-configured vault paths so other modules can refer to journal files later.
-
-## Intended Flow
-
-```text
-configure journal vault path
-add quick note
-create or append daily note
-index markdown vault
-list or search indexed files
-manage ignored paths
-```
-
-## Important Ideas
-
-- Journal paths are module paths stored in config, such as `journal.vault`.
-- Date and file naming behavior should be settings, such as
-  `journal.date_format`.
-- Quick notes and vault indexing are related but separate workflows.
-- Index data should live in ZelForge state, not inside the source tree.
-- Journal should be usable by future task, timer, and summary features.
-
-## Possible Commands
+## Commands
 
 ```bash
-zel paths set journal.vault ~/Vault
-zel config set journal.date_format "%Y-%m-%d"
-zeljournal note "Worked on timer architecture"
-zeljournal daily
-zeljournal index
-zeljournal files
-zeljournal ignore add "archive/**"
+zeljournal init
+zeljournal note "Worked on timer architecture" --tag journal --domain cwo
+zeljournal list
+zeljournal      # opens the Textual TUI
 ```
 
-## Notes From Old Attempts
+## TUI
 
-The old journal app handled note capture, editor input, automatic tags, vault
-indexing, file listing, and ignore patterns. The rebuilt version should start
-with vault configuration and one reliable capture/index flow.
+A markdown editor with tag/domain inputs, inline `#tag` autocomplete, and a
+searchable notes browser.
+
+```text
+Ctrl+L browse notes | Ctrl+S save & clear | Ctrl+Q quit
+```

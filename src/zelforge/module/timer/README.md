@@ -1,82 +1,33 @@
 # Timer Module
 
-## Purpose
+Tracks time spent on named activities (coding, writing, admin, study, chores).
+Active work writes to a live log; closed sessions are later saved to JSON.
 
-The timer module tracks time spent on named activities such as coding, writing,
-admin, study, or chores.
-
-It should support frequent start/stop use without making the user think too
-much about storage. Active work is recorded in a live log first. Older closed
-entries are later saved into permanent JSON session storage.
-
-## Intended Flow
-
-```text
-create timer
-start timer
-stop timer
-resume timer-specific previous session
-review sessions by day, range, or timer
-summarize time later
-```
-
-## Important Ideas
-
-- A timer is a reusable thing, such as `coding`.
-- A session is one period of work for a timer.
-- The live log records active and recent start/stop events.
-- `log.txt` is the active source of truth for start/stop events.
-- Permanent JSON stores closed sessions after they are old enough to save.
-- Display commands should combine saved sessions and current live-log entries.
-- Sessions should group by day, then by timer when no timer is selected.
-
-## Possible Commands
+## Commands
 
 ```bash
 zeltimer add coding --code code
 zeltimer start code
 zeltimer stop code
-zeltimer resume code
-zeltimer status
-zeltimer status code
-zeltimer status --date 2026-08-12
-zeltimer status --start-date 2026-08-01 --end-date 2026-08-12
-zeltimer status code --date 2026-08-12
-zeltimer sessions
+zeltimer status [code] [--date YYYY-MM-DD] [--start-date ... --end-date ...]
+zeltimer sessions [code] [--from ... --to ...]
 zeltimer save
-zeltimer sessions code --date 2026-07-24
-zeltimer sessions --from 2026-07-20 --to 2026-07-24
+zeltimer switch FROM TO [--title X]
+zeltimer macro add|list|run|remove ...
+zeltimer titles code
+zeltimer          # opens the Textual TUI
 ```
+
+`--datetime` on `start`/`stop` backdates an event. `switch` is a one-off
+stop+start; macros are named, reusable stop/start sequences (good for cron /
+`/schedule`).
 
 ## TUI
 
-Running `zeltimer` with no subcommand opens the TUI, built on
-[Textual](https://textual.textualize.io/) (`tui.py` + `tui.tcss`) over the same
-timer services used by the CLI. A timer list on the left, that timer's
-sessions as cards on the right. It can browse one day or a date range, start
-or stop the selected timer (prompting for a session title), and ticks every
-second so an active session's duration stays live.
-
-Controls:
+`zeltimer` with no subcommand opens a Textual TUI: timer list + session cards,
+live-ticking active session, day/range browsing, macro management.
 
 ```text
-up/down    select timer
-enter or s start/stop selected timer
-p/n        previous/next day or range window
-t          today
-d          set one date
-g          set date range
-r          refresh
-:          command palette
-q          quit
+up/down select | enter/s start-stop | p/n prev/next day | t today
+d set date | g set range | r refresh | m macros | : palette | q quit
 ```
-
-## Notes From Old Attempts
-
-The old timer already had useful ideas around a text log, session rebuilding,
-status filtering by date, and timer-specific resume. Those ideas should be
-rebuilt deliberately rather than copied directly.
-
-Current implementation writes `start` and `stop` events to `timer/log.txt`.
-`zeltimer save` promotes closed sessions older than the current UTC day into
-permanent `sessions.json` and removes those events from the log.
