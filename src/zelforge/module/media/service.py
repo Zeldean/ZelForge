@@ -894,6 +894,7 @@ class _SeriesPlan:
     folder_action: FileAction
     season_actions: list[tuple[FileAction, int]]
     move_actions: list[tuple[FileAction, series_naming.EpisodeFile]]
+    special_actions: list[tuple[FileAction, series_naming.SpecialFile]]
     # (action, season, current filename, target filename)
     episode_actions: list[tuple[FileAction, int, str, str]]
 
@@ -901,6 +902,7 @@ class _SeriesPlan:
         out = [self.folder_action]
         out.extend(action for action, _ in self.season_actions)
         out.extend(action for action, _ in self.move_actions)
+        out.extend(action for action, _ in self.special_actions)
         out.extend(action for action, *_ in self.episode_actions)
         return out
 
@@ -973,13 +975,19 @@ def rename_series_library(
             base = series_naming.clean_offline_name(analysis)
             method = "offline"
 
+        special_numbers = _confirmed_special_numbers(
+            analysis, match, existing, client
+        )
         clean_base = models.clean_name_part(base)
         (
             folder_action,
             season_actions,
             move_actions,
+            special_actions,
             episode_actions,
-        ) = _plan_series(analysis, clean_base, fix_structure=fix_structure)
+        ) = _plan_series(
+            analysis, clean_base, special_numbers=special_numbers, fix_structure=fix_structure
+        )
         plans.append(
             _SeriesPlan(
                 folder=series_folder,
@@ -992,6 +1000,7 @@ def rename_series_library(
                 folder_action=folder_action,
                 season_actions=season_actions,
                 move_actions=move_actions,
+                special_actions=special_actions,
                 episode_actions=episode_actions,
             )
         )
@@ -1024,15 +1033,46 @@ def rename_series_library(
     return SeriesRenameOutcome(all_actions, used_tmdb=searched, api_key=api_key)
 
 
+def _confirmed_special_numbers(
+    analysis: series_naming.SeriesFolderAnalysis,
+    match: series_matching.ScoredMatch | None,
+    existing: dict | None,
+    client: "tmdb.TmdbClient | None",
+) -> dict[Path, int]:
+    """Map locally labelled OVAs to TMDB-confirmed season-0 episode numbers."""
+    if not analysis.special_files or client is None:
+        return {}
+    existing_match = (existing or {}).get("match") or {}
+    if match is not None and match.verified:
+        tmdb_id = match.tmdb_id
+    elif existing_match.get("verified"):
+        tmdb_id = (existing or {}).get("tmdb_id")
+    else:
+        return {}
+    if not tmdb_id:
+        return {}
+    try:
+        season_zero = client.tv_season(tmdb_id, 0)
+    except tmdb.TmdbError:
+        return {}
+    return {
+        special.path: number
+        for special in analysis.special_files
+        if (number := series_naming.matching_special_number(special, season_zero)) is not None
+    }
+
+
 def _plan_series(
     analysis: series_naming.SeriesFolderAnalysis,
     clean_base: str,
     *,
+    special_numbers: dict[Path, int],
     fix_structure: bool,
 ) -> tuple[
     FileAction,
     list[tuple[FileAction, int]],
     list[tuple[FileAction, series_naming.EpisodeFile]],
+    list[tuple[FileAction, series_naming.SpecialFile]],
     list[tuple[FileAction, int, str, str]],
 ]:
     """Plan every action for one series folder. No disk writes.
@@ -1084,6 +1124,22 @@ def _plan_series(
             moved_seasons.add(episode.season)
             season_targets.setdefault(episode.season, season_dir)
 
+    special_actions: list[tuple[FileAction, series_naming.SpecialFile]] = []
+    claimed_special_targets: set[Path] = set()
+    for special in analysis.special_files:
+        number = special_numbers.get(special.path)
+        if number is None:
+            continue
+        target = future / "Specials" / f"{clean_base}_S00E{number:02d}{special.path.suffix}"
+        if target in claimed_special_targets or (
+            target.exists() and not _same_file(special.path, target)
+        ):
+            action = FileAction("move", special.path, target, "skipped", "target exists")
+        else:
+            action = FileAction("move", special.path, target, "planned")
+            claimed_special_targets.add(target)
+        special_actions.append((action, special))
+
     episode_actions: list[tuple[FileAction, int, str, str]] = []
     for season, episodes in sorted(analysis.season_episode_files.items()):
         season_dir = season_targets.get(season, future / f"Season_{season:02d}")
@@ -1123,7 +1179,7 @@ def _plan_series(
             (rename_action, episode.season, episode.path.name, target_name)
         )
 
-    return folder_action, season_actions, move_actions, episode_actions
+    return folder_action, season_actions, move_actions, special_actions, episode_actions
 
 
 def _apply_series(plan: _SeriesPlan) -> Path:
@@ -1176,6 +1232,25 @@ def _apply_series(plan: _SeriesPlan) -> Path:
         source.rename(destination)
         action.status = "done"
         season_dirs.setdefault(episode.season, season_dir)
+
+    for action, special in plan.special_actions:
+        if action.status != "planned":
+            continue
+        source_dir = season_dirs.get(special.season, current / f"Season_{special.season:02d}")
+        source = source_dir / special.path.name
+        assert action.target is not None
+        destination = current / "Specials" / action.target.name
+        if not source.exists():
+            action.status = "skipped"
+            action.reason = "source missing"
+            continue
+        if destination.exists() and not _same_file(source, destination):
+            action.status = "skipped"
+            action.reason = "target exists"
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(destination)
+        action.status = "done"
 
     for action, season, current_name, target_name in plan.episode_actions:
         if action.status != "planned":
