@@ -1,0 +1,42 @@
+# Python rebuild artifacts kept while the C# rewrite is developed
+dump/
+temp/
+state
+.git-zelforge/
+
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+*.egg-info/
+build/
+dist/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# .NET build and test artifacts
+[Bb]in/
+[Oo]bj/
+TestResults/
+*.nupkg
+*.snupkg
+
+# Per-user IDE/editor state
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# OS and design-tool files
+.DS_Store
+*.kra
+
+# Repository-local agent instructions are not versioned
+AGENTS.md
