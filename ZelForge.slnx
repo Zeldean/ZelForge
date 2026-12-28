@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ZelForge.Core/ZelForge.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ZelForge.Core.Tests/ZelForge.Core.Tests.csproj" />
+  </Folder>
+</Solution>
