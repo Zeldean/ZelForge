@@ -255,6 +255,68 @@ def move_videos(source: str, destination: str, dry_run: bool = False) -> list[Fi
     return actions
 
 
+def prune_input(folder: str | None = None, dry_run: bool = False) -> list[FileAction]:
+    """Delete non-video files from the input location and remove folders left empty.
+
+    Subfolder structure is preserved for any folder that still contains a
+    video file (or another non-empty folder) once non-video files are
+    removed, so multi-episode/TV folders never get merged or flattened.
+    Empty folders left behind by the deletions (including ones nested inside
+    other now-empty folders) are removed afterward, but the input root
+    itself is never removed. ``dry_run`` plans every action without
+    touching the filesystem.
+    """
+    root = Path(folder).expanduser() if folder else get_media_path("input")
+    _require_dir(root)
+    actions: list[FileAction] = []
+
+    for file_path in sorted(path for path in root.rglob("*") if path.is_file()):
+        if is_video_file(file_path):
+            continue
+        action = FileAction("delete", file_path)
+        actions.append(action)
+        if not dry_run:
+            file_path.unlink()
+            action.status = "done"
+
+    for dir_path in sorted(
+        (path for path in root.rglob("*") if path.is_dir()),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        if dry_run:
+            if _would_be_empty(dir_path, actions):
+                actions.append(FileAction("rmdir", dir_path))
+            continue
+
+        if not any(dir_path.iterdir()):
+            action = FileAction("rmdir", dir_path, status="done")
+            dir_path.rmdir()
+            actions.append(action)
+
+    return actions
+
+
+def _would_be_empty(dir_path: Path, planned_actions: list[FileAction]) -> bool:
+    """Return whether ``dir_path`` would have nothing left after a dry-run.
+
+    An entry survives if it is a file not already planned for deletion, or a
+    directory not already planned for removal (deepest-first, so a child
+    directory's own emptiness is decided — and its ``FileAction`` appended —
+    before its parent is checked here).
+    """
+    planned_deletes = {action.source for action in planned_actions if action.action == "delete"}
+    planned_rmdirs = {action.source for action in planned_actions if action.action == "rmdir"}
+    for entry in dir_path.iterdir():
+        if entry.is_file():
+            if entry not in planned_deletes:
+                return False
+        elif entry.is_dir():
+            if entry not in planned_rmdirs:
+                return False
+    return True
+
+
 # --------------------------------------------------------------------------
 # plan-first unsorted intake
 # --------------------------------------------------------------------------

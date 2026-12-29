@@ -176,6 +176,20 @@ def move(
     _echo_actions(actions, dry_run=dry_run)
 
 
+@cli.command()
+def prune(
+    folder: str | None = typer.Argument(None, help="Input folder. Defaults to media.input."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview changes; touch nothing."),
+) -> None:
+    """Delete non-video files from the input folder and remove emptied folders."""
+    try:
+        actions = service.prune_input(folder, dry_run=dry_run)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    _echo_prune_actions(actions, dry_run=dry_run)
+
+
 @intake_plan_app.callback(invoke_without_command=True)
 def plan_intake_cmd(
     ctx: typer.Context,
@@ -697,6 +711,28 @@ def _echo_actions(actions: list[service.FileAction], dry_run: bool = False) -> N
         typer.echo(
             f"{prefix}{action.action}: {action.source}{target} [{action.status}]{reason}"
         )
+
+
+_PRUNE_VERBS = {"delete": ("would delete", "deleted"), "rmdir": ("would remove", "removed")}
+
+
+def _echo_prune_actions(actions: list[service.FileAction], dry_run: bool = False) -> None:
+    if not actions:
+        typer.echo("nothing to prune")
+        return
+
+    for action in actions:
+        verb = _PRUNE_VERBS[action.action][0 if dry_run else 1]
+        typer.echo(f"{verb}: {action.source}")
+
+    counts = Counter(action.action for action in actions)
+    summary = "   ".join(
+        f"{'Files' if action == 'delete' else 'Folders removed'}: {counts[action]}"
+        for action in ("delete", "rmdir")
+        if counts.get(action)
+    )
+    typer.echo("")
+    typer.echo(summary or "nothing to do")
 
 
 def _echo_links(links: list[tuple[str, str, str]], output: str | None = None) -> None:

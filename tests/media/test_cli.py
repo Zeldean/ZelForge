@@ -135,3 +135,37 @@ def test_series_help_lists_new_commands():
     assert "list" in result.output
     assert "show" in result.output
     assert "enrich" in result.output
+
+
+def test_prune_dry_run_previews_without_touching_disk(tmp_path):
+    folder = tmp_path / "Input"
+    folder.mkdir()
+    (folder / "WWW.YTS.AG.jpg").write_bytes(b"x")
+    (folder / "Movie.mkv").write_bytes(b"x")
+
+    result = runner.invoke(cli, ["prune", str(folder), "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert "would delete" in result.output
+    assert (folder / "WWW.YTS.AG.jpg").exists()
+    assert (folder / "Movie.mkv").exists()
+
+
+def test_prune_deletes_non_video_files_and_removes_empty_folders(tmp_path):
+    folder = tmp_path / "Input"
+    poster_only = folder / "JustAPoster"
+    poster_only.mkdir(parents=True)
+    (poster_only / "poster.jpg").write_bytes(b"x")
+
+    result = runner.invoke(cli, ["prune", str(folder)])
+
+    assert result.exit_code == 0, result.output
+    assert "deleted:" in result.output
+    assert "removed:" in result.output
+    assert not poster_only.exists()
+    assert folder.exists()
+
+
+def test_prune_missing_folder_errors():
+    result = runner.invoke(cli, ["prune", "/no/such/input/folder"])
+    assert result.exit_code != 0
