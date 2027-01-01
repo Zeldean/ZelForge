@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from typer.testing import CliRunner
 
@@ -137,13 +139,14 @@ def test_series_help_lists_new_commands():
     assert "enrich" in result.output
 
 
-def test_prune_dry_run_previews_without_touching_disk(tmp_path):
+def test_prune_dry_run_previews_without_touching_disk(tmp_path, monkeypatch):
     folder = tmp_path / "Input"
     folder.mkdir()
+    monkeypatch.setattr(service, "get_media_path", lambda key, override=None: folder)
     (folder / "WWW.YTS.AG.jpg").write_bytes(b"x")
     (folder / "Movie.mkv").write_bytes(b"x")
 
-    result = runner.invoke(cli, ["prune", str(folder), "--dry-run"])
+    result = runner.invoke(cli, ["intake", "prune", "--path", str(folder), "--dry-run"])
 
     assert result.exit_code == 0, result.output
     assert "would delete" in result.output
@@ -151,13 +154,27 @@ def test_prune_dry_run_previews_without_touching_disk(tmp_path):
     assert (folder / "Movie.mkv").exists()
 
 
-def test_prune_deletes_non_video_files_and_removes_empty_folders(tmp_path):
+def test_prune_bare_invocation_defaults_to_dry_run(tmp_path, monkeypatch):
+    folder = tmp_path / "Input"
+    folder.mkdir()
+    monkeypatch.setattr(service, "get_media_path", lambda key, override=None: folder)
+    (folder / "WWW.YTS.AG.jpg").write_bytes(b"x")
+
+    result = runner.invoke(cli, ["intake", "prune", "--path", str(folder)])
+
+    assert result.exit_code == 0, result.output
+    assert "would delete" in result.output
+    assert (folder / "WWW.YTS.AG.jpg").exists()
+
+
+def test_prune_requires_yes_to_actually_delete(tmp_path, monkeypatch):
     folder = tmp_path / "Input"
     poster_only = folder / "JustAPoster"
     poster_only.mkdir(parents=True)
+    monkeypatch.setattr(service, "get_media_path", lambda key, override=None: folder)
     (poster_only / "poster.jpg").write_bytes(b"x")
 
-    result = runner.invoke(cli, ["prune", str(folder)])
+    result = runner.invoke(cli, ["intake", "prune", "--path", str(folder), "--yes"])
 
     assert result.exit_code == 0, result.output
     assert "deleted:" in result.output
@@ -166,6 +183,75 @@ def test_prune_deletes_non_video_files_and_removes_empty_folders(tmp_path):
     assert folder.exists()
 
 
+def test_prune_yes_and_dry_run_together_still_previews(tmp_path, monkeypatch):
+    folder = tmp_path / "Input"
+    folder.mkdir()
+    monkeypatch.setattr(service, "get_media_path", lambda key, override=None: folder)
+    (folder / "junk.nfo").write_bytes(b"x")
+
+    result = runner.invoke(cli, ["intake", "prune", "--path", str(folder), "--dry-run", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "would delete" in result.output
+    assert (folder / "junk.nfo").exists()
+
+
+def test_prune_never_deletes_readme(tmp_path, monkeypatch):
+    folder = tmp_path / "Input"
+    folder.mkdir()
+    monkeypatch.setattr(service, "get_media_path", lambda key, override=None: folder)
+    (folder / "README.md").write_bytes(b"x")
+    (folder / "junk.nfo").write_bytes(b"x")
+
+    result = runner.invoke(cli, ["intake", "prune", "--path", str(folder), "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert (folder / "README.md").exists()
+    assert not (folder / "junk.nfo").exists()
+
+
+def test_prune_refuses_path_outside_configured_input(tmp_path, monkeypatch):
+    configured = tmp_path / "Media" / "Input"
+    configured.mkdir(parents=True)
+    monkeypatch.setattr(service, "get_media_path", lambda key, override=None: configured)
+    outside = tmp_path / "Elsewhere"
+    outside.mkdir()
+
+    result = runner.invoke(cli, ["intake", "prune", "--path", str(outside), "--yes"])
+
+    assert result.exit_code != 0
+    assert "outside configured media.input" in result.output.lower()
+
+
+def test_prune_include_libraries_removes_empty_folders_there_too(tmp_path, monkeypatch):
+    input_root = tmp_path / "Input"
+    input_root.mkdir()
+    movies_root = tmp_path / "Movies"
+    shows_root = tmp_path / "Shows"
+    anime_root = tmp_path / "Anime"
+    empty_season = shows_root / "Some_Show" / "Season_02"
+    empty_season.mkdir(parents=True)
+    movies_root.mkdir()
+    anime_root.mkdir()
+
+    def fake_get_media_path(key, override=None):
+        paths = {
+            "input": input_root,
+            "movies": movies_root,
+            "shows": shows_root,
+            "anime": anime_root,
+        }
+        return Path(override).expanduser() if override else paths[key]
+
+    monkeypatch.setattr(service, "get_media_path", fake_get_media_path)
+
+    result = runner.invoke(cli, ["intake", "prune", "--yes", "--include-libraries"])
+
+    assert result.exit_code == 0, result.output
+    assert not empty_season.exists()
+    assert "shows" in result.output
+
+
 def test_prune_missing_folder_errors():
-    result = runner.invoke(cli, ["prune", "/no/such/input/folder"])
+    result = runner.invoke(cli, ["intake", "prune", "--path", "/no/such/input/folder", "--yes"])
     assert result.exit_code != 0

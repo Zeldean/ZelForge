@@ -36,6 +36,7 @@ zelmedia intake plan [--path PATH] --dry-run --out PLAN.json [--overwrite]
 zelmedia intake plan skip PLAN.json SELECTOR...
 zelmedia intake flag PLAN.json SELECTOR...
 zelmedia intake apply PLAN.json [--dry-run]
+zelmedia intake prune [--path PATH] [--dry-run] [--yes] [--include-libraries]
 ```
 
 `--offline` needs no API key (local cleanup only). All renames show a plan and
@@ -75,6 +76,19 @@ before `library_kind` existed default to `"shows"`.
 `intake flag PLAN.json SELECTOR...` is a separate, deliberate action — never
 run by `plan` or `apply` on their own — that moves specific flagged items
 into `media.needs_review` and deselects them in the saved plan.
+
+`intake prune` cleans up `media.input`: every non-video file is deleted
+(video files and any file named `README`, any extension/case, are never
+touched), then folders left empty by those deletions are removed, including
+folders nested inside other now-empty folders — the input root itself is
+never removed. `--path` may narrow the scope to a subfolder but it must
+resolve inside the configured `media.input` root; anything outside it is
+refused. It defaults to a dry-run preview; `--yes` is required to actually
+delete, and an explicit `--dry-run` always wins even alongside `--yes`.
+`--include-libraries` additionally removes empty nested folders under the
+Movies/Shows/Anime library roots — files there (including every video) are
+never touched, and each library root itself is preserved even when empty.
+Every deleted file and removed folder is reported.
 
 ## API key
 
