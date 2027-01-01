@@ -255,6 +255,127 @@ def move_videos(source: str, destination: str, dry_run: bool = False) -> list[Fi
     return actions
 
 
+LIBRARY_KINDS = ("movies", "shows", "anime")
+
+
+def prune_input(folder: str | None = None, *, dry_run: bool = True) -> list[FileAction]:
+    """Delete non-video files from ``media.input`` and remove folders left empty.
+
+    ``folder`` may narrow the scope to a subfolder but must resolve inside the
+    configured ``media.input`` root -- anything else raises ``ValueError``,
+    so this can never be pointed at an unrelated part of the filesystem.
+    Video files and any file named ``README`` (any extension, case
+    insensitive) are never deleted. Subfolder structure is preserved for any
+    folder that still contains a video file (or another non-empty folder)
+    once non-video files are removed, so multi-episode/TV folders never get
+    merged or flattened. Empty folders left behind by the deletions
+    (including ones nested inside other now-empty folders) are removed
+    afterward, but the input root itself is never removed. ``dry_run``
+    (default ``True``) plans every action without touching the filesystem.
+    """
+    configured_root = get_media_path("input")
+    root = Path(folder).expanduser() if folder else configured_root
+    _require_within_root(root, configured_root, label="media.input")
+    _require_dir(root)
+
+    actions: list[FileAction] = []
+    deleted_files: set[Path] = set()
+
+    for file_path in sorted(path for path in root.rglob("*") if path.is_file()):
+        if is_video_file(file_path) or _is_readme(file_path):
+            continue
+        action = FileAction("delete", file_path)
+        actions.append(action)
+        deleted_files.add(file_path)
+        if not dry_run:
+            file_path.unlink()
+            action.status = "done"
+
+    actions.extend(_prune_empty_dirs(root, dry_run=dry_run, planned_file_deletes=deleted_files))
+    return actions
+
+
+def prune_library_empty_dirs(*, dry_run: bool = True) -> dict[str, list[FileAction]]:
+    """Remove empty nested folders under the Movies/Shows/Anime library roots.
+
+    Only directories are ever removed here -- video files and any other file
+    in these curated libraries are never touched, and each library root
+    itself is preserved even when empty. ``dry_run`` (default ``True``)
+    plans every action without touching the filesystem.
+    """
+    results: dict[str, list[FileAction]] = {}
+    for kind in LIBRARY_KINDS:
+        root = get_media_path(kind)
+        if not root.is_dir():
+            results[kind] = []
+            continue
+        results[kind] = _prune_empty_dirs(root, dry_run=dry_run)
+    return results
+
+
+def _is_readme(path: Path) -> bool:
+    """Return whether ``path`` is a README file, any extension, any case."""
+    return path.stem.casefold() == "readme"
+
+
+def _require_within_root(path: Path, root: Path, *, label: str) -> None:
+    """Refuse to operate when ``path`` does not resolve inside ``root``."""
+    try:
+        path.resolve().relative_to(root.resolve())
+    except ValueError as error:
+        raise ValueError(
+            f"Refusing to operate outside configured {label}: {path} is not inside {root}"
+        ) from error
+
+
+def _prune_empty_dirs(
+    root: Path, *, dry_run: bool, planned_file_deletes: set[Path] | None = None
+) -> list[FileAction]:
+    """Remove (or plan removing) every empty nested folder under ``root``.
+
+    Processes deepest folders first so a child folder's own removal is
+    decided before its parent is checked, letting emptiness cascade upward
+    through nested folders in one pass. ``root`` itself is never removed.
+    """
+    planned_file_deletes = planned_file_deletes or set()
+    planned_rmdirs: set[Path] = set()
+    actions: list[FileAction] = []
+
+    for dir_path in sorted(
+        (path for path in root.rglob("*") if path.is_dir()),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        if dry_run:
+            if _would_be_empty(dir_path, planned_file_deletes, planned_rmdirs):
+                actions.append(FileAction("rmdir", dir_path))
+                planned_rmdirs.add(dir_path)
+            continue
+
+        try:
+            if not any(dir_path.iterdir()):
+                dir_path.rmdir()
+                actions.append(FileAction("rmdir", dir_path, status="done"))
+        except OSError:
+            continue
+
+    return actions
+
+
+def _would_be_empty(
+    dir_path: Path, planned_deletes: set[Path], planned_rmdirs: set[Path]
+) -> bool:
+    """Return whether ``dir_path`` would have nothing left after a dry-run."""
+    for entry in dir_path.iterdir():
+        if entry.is_file():
+            if entry not in planned_deletes:
+                return False
+        elif entry.is_dir():
+            if entry not in planned_rmdirs:
+                return False
+    return True
+
+
 # --------------------------------------------------------------------------
 # plan-first unsorted intake
 # --------------------------------------------------------------------------

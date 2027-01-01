@@ -176,6 +176,48 @@ def move(
     _echo_actions(actions, dry_run=dry_run)
 
 
+@intake_app.command("prune")
+def prune_intake_cmd(
+    path: str | None = typer.Option(
+        None, "--path", "-p", help="Input folder override; must stay inside media.input."
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview only. This is the default unless --yes is given."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", "-y", help="Actually delete. Without it the command only previews."
+    ),
+    include_libraries: bool = typer.Option(
+        False,
+        "--include-libraries",
+        help="Also remove empty nested folders under Movies/Shows/Anime (never deletes files).",
+    ),
+) -> None:
+    """Delete non-video clutter from media.input and remove emptied folders.
+
+    Defaults to a dry-run preview; pass --yes to actually delete (--dry-run
+    always wins if both are given). Video files and any README are never
+    removed, and only the configured media.input tree (or a folder inside
+    it) is ever touched -- a --path outside it is refused.
+    --include-libraries additionally removes empty nested folders under the
+    Movies/Shows/Anime library roots; files there are never touched.
+    """
+    effective_dry_run = dry_run or not yes
+    try:
+        actions = service.prune_input(path, dry_run=effective_dry_run)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    typer.echo("media.input")
+    _echo_prune_actions(actions, dry_run=effective_dry_run)
+
+    if include_libraries:
+        library_actions = service.prune_library_empty_dirs(dry_run=effective_dry_run)
+        for kind, kind_actions in library_actions.items():
+            typer.echo(f"{kind}")
+            _echo_prune_actions(kind_actions, dry_run=effective_dry_run)
+
+
 @intake_plan_app.callback(invoke_without_command=True)
 def plan_intake_cmd(
     ctx: typer.Context,
@@ -697,6 +739,28 @@ def _echo_actions(actions: list[service.FileAction], dry_run: bool = False) -> N
         typer.echo(
             f"{prefix}{action.action}: {action.source}{target} [{action.status}]{reason}"
         )
+
+
+_PRUNE_VERBS = {"delete": ("would delete", "deleted"), "rmdir": ("would remove", "removed")}
+
+
+def _echo_prune_actions(actions: list[service.FileAction], dry_run: bool = False) -> None:
+    if not actions:
+        typer.echo("nothing to prune")
+        return
+
+    for action in actions:
+        verb = _PRUNE_VERBS[action.action][0 if dry_run else 1]
+        typer.echo(f"{verb}: {action.source}")
+
+    counts = Counter(action.action for action in actions)
+    summary = "   ".join(
+        f"{'Files' if action == 'delete' else 'Folders removed'}: {counts[action]}"
+        for action in ("delete", "rmdir")
+        if counts.get(action)
+    )
+    typer.echo("")
+    typer.echo(summary or "nothing to do")
 
 
 def _echo_links(links: list[tuple[str, str, str]], output: str | None = None) -> None:
